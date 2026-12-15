@@ -14,13 +14,18 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 bot = telebot.TeleBot(TOKEN)
 
-# ⚠️ آیدی عددی تلگرام خودت را اینجا بگذار (روش پیدا کردنش پایین‌تر)
+# آیدی عددی تلگرام خودت (همون که ربات بهت داد)
 MY_CHAT_ID = "7232581146"
+
+# تایم‌فریم و بازه بررسی (۵ دقیقه‌ای)
+TIMEFRAME = "5m"
+CHECK_INTERVAL_MINUTES = 5
+COOLDOWN_SECONDS = 900  # ۱۵ دقیقه
 
 # ==========================================
 # ۲. دریافت داده و محاسبه اندیکاتورها
 # ==========================================
-def get_xauusd_ohlc(interval="1h", limit=200):
+def get_xauusd_ohlc(interval=TIMEFRAME, limit=200):
     """دریافت کندل‌های XAUUSD از biquote"""
     url = f"https://biquote.io/api/XAUUSD/ohlc"
     params = {"interval": interval, "limit": limit}
@@ -73,7 +78,7 @@ def analyze_and_send():
         return  # خارج از بازه، کاری نکن
     
     try:
-        df = get_xauusd_ohlc(interval="1h", limit=200)
+        df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
         if len(df) < 30:
             return
         
@@ -98,14 +103,15 @@ def analyze_and_send():
             signal = "🔴 سیگنال فروش (Sell)"
         
         if signal:
-            # جلوگیری از ارسال تکراری در ۲ ساعت اخیر
-            if last_signal_time and (now - last_signal_time).total_seconds() < 7200:
+            # جلوگیری از ارسال تکراری در ۱۵ دقیقه اخیر
+            if last_signal_time and (now - last_signal_time).total_seconds() < COOLDOWN_SECONDS:
                 return
             last_signal_time = now
             
             text = (
                 f"{signal}\n\n"
                 f"نماد: XAUUSD (طلا)\n"
+                f"تایم‌فریم: {TIMEFRAME}\n"
                 f"قیمت فعلی: {last_close:.2f}\n"
                 f"HA: {'صعودی' if ha_bullish else 'نزولی'}\n"
                 f"BB Upper: {last_bb['BB_Upper']:.2f}\n"
@@ -114,6 +120,8 @@ def analyze_and_send():
             )
             bot.send_message(MY_CHAT_ID, text)
             print(f"سیگنال ارسال شد: {signal}")
+        else:
+            print(f"بررسی شد در {now.strftime('%H:%M')} - سیگنالی وجود ندارد.")
     except Exception as e:
         print(f"خطا در تحلیل: {e}")
 
@@ -121,7 +129,9 @@ def analyze_and_send():
 # ۴. زمان‌بند
 # ==========================================
 def run_scheduler():
-    schedule.every(30).minutes.do(analyze_and_send)
+    schedule.every(CHECK_INTERVAL_MINUTES).minutes.do(analyze_and_send)
+    # یک بار هم بلافاصله بعد از روشن شدن اجرا کن
+    analyze_and_send()
     while True:
         schedule.run_pending()
         time.sleep(1)
@@ -143,13 +153,16 @@ def run_health_server():
     server.serve_forever()
 
 # ==========================================
-# ۶. اجرا
+# ۶. هندلر تلگرام
 # ==========================================
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
-    bot.reply_to(message, "ربات تحلیل طلا فعال شد. از ۸:۳۰ تا ۱۹:۳۰ هر ۳۰ دقیقه بررسی می‌کنم.")
+    bot.reply_to(message, "ربات تحلیل طلا فعال شد. از ۸:۳۰ تا ۱۹:۳۰ هر ۵ دقیقه بررسی می‌کنم.")
     bot.reply_to(message, f"آیدی عددی شما: {message.chat.id}")
 
+# ==========================================
+# ۷. اجرا
+# ==========================================
 if __name__ == "__main__":
     threading.Thread(target=run_health_server, daemon=True).start()
     threading.Thread(target=run_scheduler, daemon=True).start()
