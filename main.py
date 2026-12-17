@@ -317,13 +317,18 @@ def run_scheduler():
         time.sleep(1)
 
 # ==========================================
-# ۸. سرور HTTP
+# ۸. سرور HTTP (بهبود یافته برای cron-job.org)
 # ==========================================
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Bot is alive!")
+        self.wfile.write(b"OK")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
     def log_message(self, format, *args):
         pass
 
