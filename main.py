@@ -17,23 +17,26 @@ bot = telebot.TeleBot(TOKEN)
 
 MY_CHAT_ID = os.getenv("MY_CHAT_ID", "7232581146")
 
+# آدرس عمومی سرویس برای خود-پینگ
+PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onrender.com")
+
 # تایم‌فریم و بازه بررسی
 TIMEFRAME = "5m"
 CHECK_INTERVAL_MINUTES = 5
 
-# پارامترهای استراتژی
-BAND_PROXIMITY = 1.5   # حداکثر فاصله از باند (به دلار) = ۱۵ پیپ
-MIN_BODY = 0.5         # حداقل بدنه کندل HA (به دلار) = ۵ پیپ
+# پارامترهای استراتژی (حالت آسان برای تست)
+MIN_BODY = 0.1          # حداقل بدنه خیلی کم (۱ پیپ)
+BAND_MARGIN_PCT = 0.002 # فاصله ۰.۲٪ از باند بولینگر (حدود ۷۰ پیپ مثل قبل)
 
 # پارامترهای حد ضرر و حد سود (۱ پیپ طلا = ۰.۱ دلار)
 PIP_VALUE = 0.1
-SL_PIPS = 50           # حداکثر ۶۰ پیپ
+SL_PIPS = 50
 TP1_PIPS = 50
 TP2_PIPS = 90
 
 # کول‌داون‌ها
-SIGNAL_COOLDOWN_SECONDS = 900      # ۱۵ دقیقه بین هر سیگنال
-OPPOSITE_COOLDOWN_SECONDS = 3600   # ۶۰ دقیقه برای سیگنال مخالف
+SIGNAL_COOLDOWN_SECONDS = 600      # ۱۰ دقیقه بین سیگنال‌های هم‌جهت
+OPPOSITE_COOLDOWN_SECONDS = 1800   # ۳۰ دقیقه برای سیگنال مخالف
 
 # ==========================================
 # ۲. دریافت داده و اندیکاتورها
@@ -194,7 +197,7 @@ def monitor_active_signal(df, now):
                 sig["tp1_sent"] = True
 
 # ==========================================
-# ۶. تحلیل و تولید سیگنال
+# ۶. تحلیل و تولید سیگنال (شرایط آسان)
 # ==========================================
 def analyze_and_send():
     global active_signal, last_signal_direction, last_signal_time
@@ -229,29 +232,18 @@ def analyze_and_send():
             return
 
         last_ha = ha.iloc[-1]
-        prev_ha = ha.iloc[-2]
-        last_close = df["close"].iloc[-1]
-        prev_close = df["close"].iloc[-2]
+        last_close = float(df["close"].iloc[-1])
 
         ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
         ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
-        prev_ha_bearish = prev_ha["HA_Close"] < prev_ha["HA_Open"]
-        prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
         body = abs(last_ha["HA_Close"] - last_ha["HA_Open"])
 
-        near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
-        near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
-        momentum_up = last_close > prev_close + 0.1
-        momentum_down = last_close < prev_close - 0.1
+        # فاصله درصدی از باند بولینگر (مثل نسخه اول، آسان)
+        near_lower = last_close <= last_bb["BB_Lower"] * (1 + BAND_MARGIN_PCT)
+        near_upper = last_close >= last_bb["BB_Upper"] * (1 - BAND_MARGIN_PCT)
 
-        buy_signal = (
-            ha_bullish and prev_ha_bearish and
-            near_lower and momentum_up and body > MIN_BODY
-        )
-        sell_signal = (
-            ha_bearish and prev_ha_bullish and
-            near_upper and momentum_down and body > MIN_BODY
-        )
+        buy_signal = ha_bullish and near_lower and body > MIN_BODY
+        sell_signal = ha_bearish and near_upper and body > MIN_BODY
 
         direction = None
         if buy_signal:
@@ -274,7 +266,7 @@ def analyze_and_send():
                 return
 
         # محاسبه سطوح
-        entry = round(float(last_close), 2)
+        entry = round(last_close, 2)
         if direction == "BUY":
             sl = round(entry - SL_PIPS * PIP_VALUE, 2)
             tp1 = round(entry + TP1_PIPS * PIP_VALUE, 2)
@@ -307,17 +299,26 @@ def analyze_and_send():
         analyze_lock.release()
 
 # ==========================================
-# ۷. زمان‌بند
+# ۷. زمان‌بند و خود-پینگ
 # ==========================================
+def self_ping():
+    try:
+        requests.get(PUBLIC_URL, timeout=10)
+        print(f"Self-ping OK at {time.strftime('%H:%M:%S')}")
+    except Exception as e:
+        print(f"Self-ping failed: {e}")
+
 def run_scheduler():
     schedule.every(CHECK_INTERVAL_MINUTES).minutes.do(analyze_and_send)
+    schedule.every(5).minutes.do(self_ping)
     analyze_and_send()
+    self_ping()
     while True:
         schedule.run_pending()
         time.sleep(1)
 
 # ==========================================
-# ۸. سرور HTTP (بهبود یافته برای cron-job.org)
+# ۸. سرور HTTP
 # ==========================================
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -342,7 +343,7 @@ def run_health_server():
 # ==========================================
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
-    bot.reply_to(message, "ربات تحلیل طلا فعال شد. از ۸:۳۰ تا ۱۹:۳۰ هر ۵ دقیقه بررسی می‌کنم.")
+    bot.reply_to(message, "ربات تحلیل طلا (حالت تست آسان) فعال شد. از ۸:۳۰ تا ۱۹:۳۰ هر ۵ دقیقه بررسی می‌کنم.")
     bot.reply_to(message, f"آیدی عددی شما: {message.chat.id}")
 
 @bot.message_handler(commands=["status"])
@@ -367,5 +368,5 @@ def send_status(message):
 if __name__ == "__main__":
     threading.Thread(target=run_health_server, daemon=True).start()
     threading.Thread(target=run_scheduler, daemon=True).start()
-    print("Bot is running... 🚀")
+    print("Bot is running (easy mode + self-ping)... 🚀")
     bot.infinity_polling(timeout=10, long_polling_timeout=5)
