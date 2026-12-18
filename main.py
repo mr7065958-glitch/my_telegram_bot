@@ -21,20 +21,20 @@ PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onre
 
 TIMEFRAME = "5m"
 CHECK_INTERVAL_MINUTES = 5
-SIGNAL_COOLDOWN_SECONDS = 900
-OPPOSITE_COOLDOWN_SECONDS = 3600
+SIGNAL_COOLDOWN_SECONDS = 600      # ۱۰ دقیقه بین هم‌جهت‌ها
+OPPOSITE_COOLDOWN_SECONDS = 1800   # ۳۰ دقیقه بین مخالف‌ها
 
-# پارامترهای استراتژی
-MIN_BODY = 3.0           # حداقل بدنه کندل HA = ۳۰ پیپ
-BAND_PROXIMITY = 3.0     # فاصله از باند بولینگر = ۳۰ پیپ
-MOMENTUM = 0.5           # حداقل مومنتوم = ۵ پیپ
+# پارامترهای استراتژی (تعادلی برای ۷-۸ سیگنال در روز)
+MIN_BODY = 1.5           # حداقل بدنه = ۱۵ پیپ
+BAND_PROXIMITY = 5.0     # فاصله از باند = ۵۰ پیپ
+MOMENTUM = 0.2           # مومنتوم = ۲ پیپ
 
 # پارامترهای RSI
 RSI_PERIOD = 14
-RSI_BUY_MAX = 65         # در خرید، RSI نباید بیشتر از ۶۵ باشد (نه در اشباع خرید شدید)
-RSI_SELL_MIN = 35        # در فروش، RSI نباید کمتر از ۳۵ باشد
+RSI_BUY_MAX = 70
+RSI_SELL_MIN = 30
 
-# پارامترهای SL/TP (۱ پیپ طلا = ۰.۱ دلار)
+# SL/TP
 PIP_VALUE = 0.1
 SL_PIPS = 50
 TP1_PIPS = 50
@@ -96,8 +96,7 @@ def calculate_rsi(df, period=RSI_PERIOD):
     gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
     rs = gain / loss
-    rsi = 100 - (100 / (1 + rs))
-    return rsi
+    return 100 - (100 / (1 + rs))
 
 # ==========================================
 # ۳. وضعیت‌ها و پیام‌ها
@@ -184,16 +183,13 @@ def live_monitor_loop():
             if sig is None:
                 time.sleep(MONITOR_INTERVAL_SECONDS)
                 continue
-
             price = get_live_price()
             if price is None:
                 time.sleep(MONITOR_INTERVAL_SECONDS)
                 continue
-
             direction = sig["direction"]
             sl, tp1, tp2 = sig["sl"], sig["tp1"], sig["tp2"]
             hit = None
-
             if direction == "BUY":
                 if price <= sl:
                     hit = "SL"
@@ -208,7 +204,6 @@ def live_monitor_loop():
                     hit = "TP2"
                 elif price <= tp1 and not sig["tp1_sent"]:
                     hit = "TP1"
-
             if hit == "SL":
                 send_sl_message(sig)
                 with signal_lock:
@@ -226,7 +221,7 @@ def live_monitor_loop():
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۵. تحلیل و تولید سیگنال (با RSI)
+# ۵. تحلیل و تولید سیگنال (شرایط تعادلی)
 # ==========================================
 def analyze_and_send():
     global active_signal, last_signal_direction, last_signal_time
@@ -274,11 +269,8 @@ def analyze_and_send():
         momentum_up = last_close > prev_close + MOMENTUM
         momentum_down = last_close < prev_close - MOMENTUM
 
-        # فیلتر RSI: در اشباع خرید شدید (>65) خرید نکن و در اشباع فروش شدید (<35) فروش نکن
         rsi_allows_buy = last_rsi < RSI_BUY_MAX
         rsi_allows_sell = last_rsi > RSI_SELL_MIN
-
-        # فیلتر کراس RSI برای تأیید برگشت (اختیاری، سیگنال قوی‌تر)
         rsi_cross_up = prev_rsi < 30 and last_rsi >= 30
         rsi_cross_down = prev_rsi > 70 and last_rsi <= 70
 
@@ -292,8 +284,6 @@ def analyze_and_send():
             near_upper and momentum_down and body > MIN_BODY and
             rsi_allows_sell
         )
-
-        # اگر RSI در ناحیه‌ی برگشتی بود، شرط Heikin قبلی را نرم‌تر می‌کنیم (اختیاری)
         if not buy_signal and ha_bullish and near_lower and momentum_up and rsi_cross_up and body > MIN_BODY:
             buy_signal = True
         if not sell_signal and ha_bearish and near_upper and momentum_down and rsi_cross_down and body > MIN_BODY:
@@ -336,7 +326,7 @@ def analyze_and_send():
             }
         last_signal_direction = direction
         last_signal_time = now
-        print(f"سیگنال {direction} ارسال شد (RSI={last_rsi:.1f}). ورود: {entry}, SL: {sl}, TP1: {tp1}, TP2: {tp2}")
+        print(f"سیگنال {direction} ارسال شد. RSI={last_rsi:.1f}, ورود={entry}, SL={sl}, TP1={tp1}, TP2={tp2}")
 
     except Exception as e:
         print(f"خطا در تحلیل: {e}")
@@ -384,12 +374,16 @@ def run_server():
     server.serve_forever()
 
 # ==========================================
-# ۷. هندلرهای تلگرام
+# ۷. تلگرام
 # ==========================================
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
-    bot.reply_to(message, "ربات تحلیل طلا (Heikin + Bollinger + RSI + مانیتور زنده) فعال شد. از ۸:۳۰ تا ۱۹:۳۰ هر ۵ دقیقه بررسی می‌کنم.")
-    bot.reply_to(message, f"آیدی عددی شما: {message.chat.id}")
+    welcome_text = (
+        "خیلی خوش اومدی رفیق\n"
+        "اینجا قراره ترس‌هاتو کنار بزاری\n"
+        "😎 و جزو آدم‌های قدرتمند توی این دنیا بشی 😎"
+    )
+    bot.reply_to(message, welcome_text)
 
 @bot.message_handler(commands=["status"])
 def send_status(message):
@@ -419,5 +413,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Bot is running (Heikin + Bollinger + RSI + Live Monitor)... 🚀")
+    print("Gold Bot is running (balanced mode)... 🚀")
     run_server()
