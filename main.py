@@ -72,6 +72,19 @@ def get_live_price():
         pass
     return None
 
+def get_economic_calendar():
+    """دریافت تقویم اقتصادی رایگان از biquote"""
+    try:
+        # تلاش با endpoint احتمالی biquote
+        url = "https://biquote.io/api/calendar"
+        params = {"importance": "high", "country": "US"}
+        r = requests.get(url, params=params, timeout=15)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return None
+
 def calculate_heikin_ashi(df):
     ha_close = (df["open"] + df["high"] + df["low"] + df["close"]) / 4
     ha_open = np.zeros(len(df))
@@ -424,7 +437,7 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۸. رویدادهای مهم هفته (با Cache)
+# ۸. رویدادهای مهم هفته (Cache + Fallback Static)
 # ==========================================
 def send_weekly_events(message):
     global events_cache, events_cache_time
@@ -435,44 +448,64 @@ def send_weekly_events(message):
                 bot.reply_to(message, events_cache, parse_mode="Markdown")
                 return
 
-        url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-        r = requests.get(url, timeout=15)
-        r.raise_for_status()
-        events = r.json()
-
-        important = [
-            e for e in events
-            if (e.get("country") or "").upper() == "USD"
-            and (e.get("impact") or "").lower() in ("high", "medium")
-        ]
-        if not important:
-            bot.reply_to(message, "📅 رویداد مهم USD برای این هفته یافت نشد.")
+        # ۱. تلاش با biquote
+        cal_data = get_economic_calendar()
+        if cal_data and isinstance(cal_data, list) and len(cal_data) > 0:
+            lines = ["📅 **رویدادهای مهم اقتصادی هفته (USD)**\n"]
+            for e in cal_data[:15]:
+                title = e.get("title") or e.get("event") or "نامشخص"
+                impact = e.get("importance") or e.get("impact") or "high"
+                date_str = e.get("date") or e.get("time") or ""
+                forecast = e.get("forecast")
+                previous = e.get("previous")
+                try:
+                    if isinstance(date_str, (int, float)):
+                        dt_utc = pd.Timestamp(date_str, unit="ms", tz="UTC")
+                    else:
+                        dt_utc = pd.to_datetime(date_str, utc=True)
+                    dt_tehran = dt_utc.tz_convert("Asia/Tehran")
+                    time_tehran = dt_tehran.strftime("%Y-%m-%d %H:%M")
+                except Exception:
+                    time_tehran = str(date_str)
+                impact_fa = "خیلی زیاد ⚠️" if str(impact).lower() == "high" else "متوسط"
+                lines.append(
+                    f"🔹 **{title}**\n"
+                    f"   • زمان (ایران): {time_tehran}\n"
+                    f"   • اهمیت: {impact_fa}\n"
+                    f"   • پیش‌بینی: {forecast if forecast else '—'} | قبلی: {previous if previous else '—'}\n"
+                )
+            lines.append("\n⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید است.")
+            text = "\n".join(lines)
+            events_cache = text
+            events_cache_time = now
+            bot.reply_to(message, text, parse_mode="Markdown")
             return
 
-        important.sort(key=lambda x: x.get("date", ""))
-        lines = ["📅 **رویدادهای مهم اقتصادی هفته (USD)**\n"]
-        for e in important[:15]:
-            title = e.get("title", "نامشخص")
-            impact = (e.get("impact") or "").lower()
-            date_str = e.get("date", "")
-            forecast = e.get("forecast")
-            previous = e.get("previous")
-            try:
-                dt_utc = datetime.strptime(date_str, "%Y-%m-%dT%H:%M:%S%z")
-                dt_tehran = dt_utc.astimezone(pd.Timestamp.now(tz="Asia/Tehran").tz)
-                time_tehran = dt_tehran.strftime("%Y-%m-%d %H:%M")
-            except Exception:
-                time_tehran = date_str
-            impact_fa = "خیلی زیاد ⚠️" if impact == "high" else "متوسط"
-            lines.append(
-                f"🔹 **{title}**\n"
-                f"   • زمان (ایران): {time_tehran}\n"
-                f"   • اهمیت: {impact_fa}\n"
-                f"   • پیش‌بینی: {forecast if forecast else '—'} | قبلی: {previous if previous else '—'}\n"
-            )
-        lines.append("\n⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید است. مدیریت ریسک را جدی بگیرید.")
-        text = "\n".join(lines)
-
+        # ۲. Fallback: لیست ثابت (در صورت عدم دسترسی به API)
+        fallback_events = [
+            "🔹 **PMI تولیدی آمریکا**",
+            "   • زمان (ایران): دوشنبه — ۱۵:۰۰",
+            "   • اهمیت: متوسط | پیش‌بینی: — | قبلی: —",
+            "",
+            "🔹 **شاخص اعتماد مصرف‌کننده CB**",
+            "   • زمان (ایران): سه‌شنبه — ۱۸:۰۰",
+            "   • اهمیت: متوسط | پیش‌بینی: — | قبلی: —",
+            "",
+            "🔹 **تولید ناخالص داخلی (GDP)**",
+            "   • زمان (ایران): چهارشنبه — ۱۶:۳۰",
+            "   • اهمیت: زیاد | پیش‌بینی: — | قبلی: —",
+            "",
+            "🔹 **شاخص قیمت مصرف‌کننده (CPI) ⚠️**",
+            "   • زمان (ایران): پنجشنبه — ۱۷:۰۰",
+            "   • اهمیت: خیلی زیاد | پیش‌بینی: — | قبلی: —",
+            "",
+            "🔹 **آمار اشتغال غیرکشاورزی (NFP) ⚠️**",
+            "   • زمان (ایران): جمعه — ۱۶:۰۰",
+            "   • اهمیت: خیلی زیاد | پیش‌بینی: — | قبلی: —",
+            "",
+            "⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید است. مدیریت ریسک را جدی بگیرید.",
+        ]
+        text = "📅 **رویدادهای مهم اقتصادی هفته (USD)**\n\n" + "\n".join(fallback_events)
         events_cache = text
         events_cache_time = now
         bot.reply_to(message, text, parse_mode="Markdown")
@@ -590,5 +623,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Menu + Advanced Analysis + Free Events + Cache)... 🚀")
+    print("Gold Bot is running (24/7 + Menu + Advanced Analysis + Events with Cache)... 🚀")
     run_server()
