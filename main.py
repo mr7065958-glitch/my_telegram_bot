@@ -9,11 +9,13 @@ import telebot
 import telebot.types
 import schedule
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from datetime import datetime, timedelta
 
 # ==========================================
 # ۱. تنظیمات
 # ==========================================
 TOKEN = os.getenv("TELEGRAM_TOKEN")
+FINNHUB_KEY = os.getenv("FINNHUB_API_KEY")
 bot = telebot.TeleBot(TOKEN)
 
 MY_CHAT_ID = os.getenv("MY_CHAT_ID", "7232581146")
@@ -138,9 +140,6 @@ TP2_MESSAGES = [
     "🔥🚀 آفرین! TP2 رو هم زدی! 🎯💵 این سود نتیجه‌ی صبر و دیسیپلینه. حالا یه قدم برقص و انرژی بگیر 🕺💃",
 ]
 
-# ==========================================
-# ۴. ارسال پیام‌ها
-# ==========================================
 def send_sl_message(sig):
     text = f"❌ حد ضرر فعال شد (SL: {sig['sl']})\n\n" + random.choice(SL_MESSAGES)
     try:
@@ -190,7 +189,7 @@ def send_signal_message(direction, entry, sl, tp1, tp2, last_bb, last_ha, last_r
         print(f"خطا سیگنال: {e}")
 
 # ==========================================
-# ۵. مانیتور زنده TP/SL
+# ۴. مانیتور زنده TP/SL
 # ==========================================
 def live_monitor_loop():
     while True:
@@ -238,11 +237,10 @@ def live_monitor_loop():
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۶. تحلیل ۲۴ ساعته
+# ۵. تحلیل ۲۴ ساعته
 # ==========================================
 def analyze_and_send():
     global active_signal, last_signal_direction, last_signal_time
-
     if not analyze_lock.acquire(blocking=False):
         return
     try:
@@ -260,7 +258,6 @@ def analyze_and_send():
             return
         with signal_lock:
             if active_signal is not None:
-                print(f"سیگنال فعال ({active_signal['direction']}) در جریان است.")
                 return
         last_ha = ha.iloc[-1]
         prev_ha = ha.iloc[-2]
@@ -287,7 +284,6 @@ def analyze_and_send():
             sell_signal = True
         direction = "BUY" if buy_signal else ("SELL" if sell_signal else None)
         if direction is None:
-            print(f"بررسی {now.strftime('%H:%M')} - سیگنالی نیست. RSI={last_rsi:.1f}")
             return
         if last_signal_time is not None:
             elapsed = (now - last_signal_time).total_seconds()
@@ -318,14 +314,13 @@ def analyze_and_send():
             }
         last_signal_direction = direction
         last_signal_time = now
-        print(f"سیگنال {direction} ارسال شد. RSI={last_rsi:.1f}")
     except Exception as e:
         print(f"خطا در تحلیل: {e}")
     finally:
         analyze_lock.release()
 
 # ==========================================
-# ۷. تحلیل ۱ دقیقه‌ای
+# ۶. تحلیل ۱ دقیقه‌ای
 # ==========================================
 def analyze_1m_and_send():
     try:
@@ -371,7 +366,7 @@ def analyze_1m_and_send():
         print(f"خطا در تحلیل ۱ دقیقه: {e}")
 
 # ==========================================
-# ۸. تحلیل بازار (کامل و حرفه‌ای)
+# ۷. تحلیل بازار
 # ==========================================
 def send_market_analysis(message):
     try:
@@ -384,40 +379,28 @@ def send_market_analysis(message):
         rsi = calculate_rsi(df)
         obv = calculate_obv(df)
         atr = calculate_atr(df)
-
         last_bb = bb.iloc[-1]
         last_rsi = float(rsi.iloc[-1])
         last_ha = ha.iloc[-1]
         last_close = float(df["close"].iloc[-1])
         last_atr = float(atr.iloc[-1])
-
-        # محاسبه پهنای باند (Bollinger Bandwidth)
         bandwidth_pct = ((last_bb["BB_Upper"] - last_bb["BB_Lower"]) / last_bb["BB_Mid"]) * 100
-
-        # روند OBV در ۱۰ کندل اخیر
         obv_change = obv.iloc[-1] - obv.iloc[-10]
         obv_status = "صعودی" if obv_change > 0 else ("نزولی" if obv_change < 0 else "خنثی")
-
-        # تغییرات ۲۴ ساعته و بازده ۲ روزه
         df_24h = df.iloc[-288:] if len(df) >= 288 else df
         change_24h = ((df_24h["close"].iloc[-1] - df_24h["close"].iloc[0]) / df_24h["close"].iloc[0]) * 100
         df_2d = df.iloc[-576:] if len(df) >= 576 else df
         return_2d = ((df_2d["close"].iloc[-1] - df_2d["close"].iloc[0]) / df_2d["close"].iloc[0]) * 100
-
-        # وضعیت روند و جمع‌بندی
         ha_trend = "صعودی" if last_ha["HA_Close"] > last_ha["HA_Open"] else "نزولی"
-        rsi_state = "اشباع خرید" if last_rsi > 70 else ("اشباع فروش" if last_rsi < 30 else "نرمال")
         bb_state = "فشرده (احتمال حرکت قوی)" if bandwidth_pct < 1 else ("باز (نوسان بالا)" if bandwidth_pct > 3 else "متوسط")
-
         if last_rsi > 70 and ha_trend == "صعودی":
-            summary = "قیمت در ناحیه اشباع خرید و روند صعودی است؛ احتمال اصلاح یا توقف وجود دارد. مدیریت ریسک را جدی بگیرید."
+            summary = "قیمت در ناحیه اشباع خرید و روند صعودی است؛ احتمال اصلاح یا توقف وجود دارد."
         elif last_rsi < 30 and ha_trend == "نزولی":
-            summary = "قیمت در ناحیه اشباع فروش و روند نزولی است؛ احتمال برگشت یا توقف وجود دارد. مدیریت ریسک را جدی بگیرید."
+            summary = "قیمت در ناحیه اشباع فروش و روند نزولی است؛ احتمال برگشت یا توقف وجود دارد."
         elif bandwidth_pct < 1:
             summary = "باندهای بولینگر فشرده‌اند و احتمال حرکت قوی وجود دارد؛ منتظر شکست معتبر بمانید."
         else:
             summary = "بازار در حالت نرمال است؛ روند فعلی و تأییدیه‌های حجمی را دنبال کنید."
-
         text = (
             f"📈 سیگنال‌های تکنیکال\n"
             f"شاخص RSI: {last_rsi:.1f} — بر مبنای کندل بسته، حرکت {ha_trend} به مقاومت نزدیک است و ادامه آن به تأیید نیاز دارد.\n\n"
@@ -437,29 +420,65 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۹. رویدادهای مهم هفته
+# ۸. رویدادهای مهم هفته (خودکار از Finnhub)
 # ==========================================
 def send_weekly_events(message):
+    if not FINNHUB_KEY:
+        bot.reply_to(message, "⚠️ API Key فینهب تنظیم نشده. لطفاً FINNHUB_API_KEY را در Environment Variables رندر اضافه کن.")
+        return
     try:
-        events = [
-            "📅 رویدادهای مهم اقتصادی هفته",
-            "",
-            "🔸 دوشنبه: شاخص PMI تولیدی آمریکا",
-            "🔸 سه‌شنبه: شاخص اعتماد مصرف‌کننده CB",
-            "🔸 چهارشنبه: آمار تولید ناخالص داخلی (GDP)",
-            "🔸 پنجشنبه: شاخص قیمت مصرف‌کننده (CPI) - بسیار مهم",
-            "🔸 جمعه: آمار اشتغال غیرکشاورزی (NFP) - بسیار مهم",
-            "",
-            "⚠️ توجه: در ساعات انتشار این اخبار، نوسان بازار افزایش می‌یابد. مدیریت ریسک را جدی بگیرید.",
-            "",
-            "💡 برای دقت بیشتر، تقویم اقتصادی را از منابع معتبر چک کنید."
-        ]
-        bot.reply_to(message, "\n".join(events))
+        now = pd.Timestamp.now(tz="Asia/Tehran")
+        from_date = now.strftime("%Y-%m-%d")
+        to_date = (now + timedelta(days=7)).strftime("%Y-%m-%d")
+        url = "https://finnhub.io/api/v1/calendar/economic"
+        params = {"from": from_date, "to": to_date, "token": FINNHUB_KEY}
+        r = requests.get(url, params=params, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+        events = data.get("economicCalendar", [])
+        if not events:
+            bot.reply_to(message, "📅 رویداد مهمی برای هفته آینده یافت نشد.")
+            return
+        # فیلتر: فقط USD و اهمیت بالا/متوسط
+        important = []
+        for e in events:
+            country = (e.get("country") or "").upper()
+            impact = (e.get("impact") or "").lower()
+            if country == "US" and impact in ("high", "medium"):
+                important.append(e)
+        if not important:
+            bot.reply_to(message, "📅 رویداد مهم USD برای هفته آینده یافت نشد.")
+            return
+        # مرتب‌سازی بر اساس زمان
+        important.sort(key=lambda x: x.get("time", ""))
+        lines = ["📅 **رویدادهای مهم اقتصادی هفته (USD)**\n"]
+        for e in important[:15]:
+            event_name = e.get("event", "نامشخص")
+            impact = (e.get("impact") or "").lower()
+            time_str = e.get("time", "")
+            estimate = e.get("estimate")
+            prev = e.get("prev")
+            # تبدیل زمان UTC به تهران
+            try:
+                dt_utc = datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
+                dt_tehran = dt_utc + timedelta(hours=3, minutes=30)
+                time_tehran = dt_tehran.strftime("%Y-%m-%d %H:%M")
+            except Exception:
+                time_tehran = time_str
+            impact_fa = "خیلی زیاد ⚠️" if impact == "high" else "متوسط"
+            lines.append(
+                f"🔹 **{event_name}**\n"
+                f"   • زمان (ایران): {time_tehran}\n"
+                f"   • اهمیت: {impact_fa}\n"
+                f"   • پیش‌بینی: {estimate if estimate is not None else '—'} | قبلی: {prev if prev is not None else '—'}\n"
+            )
+        lines.append("\n⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید است. مدیریت ریسک را جدی بگیرید.")
+        bot.reply_to(message, "\n".join(lines), parse_mode="Markdown")
     except Exception as e:
         bot.reply_to(message, f"خطا در دریافت رویدادها: {e}")
 
 # ==========================================
-# ۱۰. وضعیت سیگنال فعال
+# ۹. وضعیت سیگنال فعال
 # ==========================================
 def send_status(message):
     with signal_lock:
@@ -476,7 +495,7 @@ def send_status(message):
     bot.reply_to(message, text)
 
 # ==========================================
-# ۱۱. منوی اصلی (Inline Keyboard)
+# ۱۰. منوی اصلی
 # ==========================================
 def main_menu_keyboard():
     keyboard = telebot.types.InlineKeyboardMarkup(row_width=2)
@@ -517,7 +536,7 @@ def handle_callback(call):
             pass
 
 # ==========================================
-# ۱۲. زمان‌بند و وب‌سرور
+# ۱۱. زمان‌بند و وب‌سرور
 # ==========================================
 def run_scheduler():
     schedule.every(CHECK_INTERVAL_MINUTES).minutes.do(analyze_and_send)
@@ -557,7 +576,7 @@ def run_server():
     server.serve_forever()
 
 # ==========================================
-# ۱۳. اجرا
+# ۱۲. اجرا
 # ==========================================
 if __name__ == "__main__":
     try:
@@ -569,5 +588,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Menu + Advanced Analysis)... 🚀")
+    print("Gold Bot is running (24/7 + Menu + Advanced Analysis + Auto Events)... 🚀")
     run_server()
