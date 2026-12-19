@@ -10,7 +10,6 @@ import telebot.types
 import schedule
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timedelta
-from collections import defaultdict
 
 # ==========================================
 # ۱. تنظیمات
@@ -19,6 +18,7 @@ TOKEN = os.getenv("TELEGRAM_TOKEN")
 bot = telebot.TeleBot(TOKEN)
 
 MY_CHAT_ID = os.getenv("MY_CHAT_ID", "7232581146")
+CHANNEL_ID = os.getenv("CHANNEL_ID", "-1005638078036")
 PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onrender.com")
 
 TIMEFRAME = "5m"
@@ -41,8 +41,7 @@ TP2_PIPS = 90
 
 MONITOR_INTERVAL_SECONDS = 5
 
-# تاریخچه سیگنال‌ها برای گزارش‌گیری
-signal_history = []  # لیست دیکشنری‌ها: {time, direction, entry, sl, tp1, tp2, result}
+signal_history = []
 
 # ==========================================
 # ۲. دریافت داده و اندیکاتورها
@@ -144,7 +143,6 @@ TP2_MESSAGES = [
 ]
 
 def record_signal_result(sig, result):
-    """ثبت نتیجه سیگنال در تاریخچه"""
     signal_history.append({
         "time": sig.get("open_time", pd.Timestamp.now(tz="Asia/Tehran")),
         "direction": sig["direction"],
@@ -152,15 +150,24 @@ def record_signal_result(sig, result):
         "sl": sig["sl"],
         "tp1": sig["tp1"],
         "tp2": sig["tp2"],
-        "result": result  # "SL", "TP1", "TP2"
+        "result": result
     })
 
-def send_sl_message(sig):
-    text = f"❌ حد ضرر فعال شد (SL: {sig['sl']})\n\n" + random.choice(SL_MESSAGES)
+def send_to_user_and_channel(text):
+    """ارسال پیام هم به چت کاربر و هم به کانال"""
     try:
         bot.send_message(MY_CHAT_ID, text)
     except Exception as e:
-        print(f"خطا SL: {e}")
+        print(f"خطا ارسال به کاربر: {e}")
+    if CHANNEL_ID:
+        try:
+            bot.send_message(CHANNEL_ID, text)
+        except Exception as e:
+            print(f"خطا ارسال به کانال: {e}")
+
+def send_sl_message(sig):
+    text = f"❌ حد ضرر فعال شد (SL: {sig['sl']})\n\n" + random.choice(SL_MESSAGES)
+    send_to_user_and_channel(text)
     record_signal_result(sig, "SL")
 
 def send_tp1_message(sig):
@@ -169,17 +176,11 @@ def send_tp1_message(sig):
         "بخشی از سودت رو ببند و ریسک‌فری کن تا خیالت راحت بشه. "
         "ادامه مسیر تا TP2 هم می‌تونه جذاب باشه 😉"
     )
-    try:
-        bot.send_message(MY_CHAT_ID, text)
-    except Exception as e:
-        print(f"خطا TP1: {e}")
+    send_to_user_and_channel(text)
 
 def send_tp2_message(sig):
     text = f"🏁 حد سود دوم فعال شد (TP2: {sig['tp2']})\n\n" + random.choice(TP2_MESSAGES)
-    try:
-        bot.send_message(MY_CHAT_ID, text)
-    except Exception as e:
-        print(f"خطا TP2: {e}")
+    send_to_user_and_channel(text)
     record_signal_result(sig, "TP2")
 
 def send_signal_message(direction, entry, sl, tp1, tp2, last_bb, last_ha, last_rsi, now, tf=TIMEFRAME):
@@ -200,10 +201,7 @@ def send_signal_message(direction, entry, sl, tp1, tp2, last_bb, last_ha, last_r
         f"BB Lower: {last_bb['BB_Lower']:.2f}\n"
         f"زمان: {now.strftime('%Y-%m-%d %H:%M')} (ایران)"
     )
-    try:
-        bot.send_message(MY_CHAT_ID, text)
-    except Exception as e:
-        print(f"خطا سیگنال: {e}")
+    send_to_user_and_channel(text)
 
 # ==========================================
 # ۴. مانیتور زنده TP/SL
@@ -437,10 +435,9 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۸. گزارشات سیگنال (روزانه/هفتگی/ماهانه)
+# ۸. گزارشات سیگنال
 # ==========================================
 def build_signal_report(period):
-    """ساخت گزارش بر اساس بازه زمانی: daily, weekly, monthly"""
     now = pd.Timestamp.now(tz="Asia/Tehran")
     if period == "daily":
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -454,7 +451,6 @@ def build_signal_report(period):
     else:
         return "بازه نامعتبر."
 
-    # فیلتر سیگنال‌ها بر اساس زمان
     filtered = [s for s in signal_history if s["time"] >= start]
     if not filtered:
         return f"📊 گزارش {label}: هیچ سیگنالی در این بازه ثبت نشده است."
@@ -464,8 +460,6 @@ def build_signal_report(period):
     tp2_count = sum(1 for s in filtered if s["result"] == "TP2")
     tp1_count = sum(1 for s in filtered if s["result"] == "TP1")
     win_rate = ((tp1_count + tp2_count) / total * 100) if total > 0 else 0
-
-    # تفکیک خرید و فروش
     buy_count = sum(1 for s in filtered if s["direction"] == "BUY")
     sell_count = sum(1 for s in filtered if s["direction"] == "SELL")
 
@@ -499,7 +493,7 @@ def send_status(message):
     bot.reply_to(message, text)
 
 # ==========================================
-# ۱۰. منوی اصلی (Reply Keyboard - روی کیبورد گوشی)
+# ۱۰. منوی اصلی (Reply Keyboard)
 # ==========================================
 def main_reply_keyboard():
     keyboard = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
@@ -613,5 +607,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Reply Keyboard + Reports + Analysis)... 🚀")
+    print("Gold Bot is running (24/7 + Channel Forwarding + Reports)... 🚀")
     run_server()
