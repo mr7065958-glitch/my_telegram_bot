@@ -40,10 +40,9 @@ TP2_PIPS = 90
 
 MONITOR_INTERVAL_SECONDS = 5
 
-# کش رویدادها
 events_cache = None
 events_cache_time = None
-EVENTS_CACHE_TTL = 3600  # ۱ ساعت
+EVENTS_CACHE_TTL = 3600
 
 # ==========================================
 # ۲. دریافت داده و اندیکاتورها
@@ -68,19 +67,6 @@ def get_live_price():
         if r.status_code == 200:
             data = r.json()
             return float(data.get("price") or data.get("bid") or data.get("ask"))
-    except Exception:
-        pass
-    return None
-
-def get_economic_calendar():
-    """دریافت تقویم اقتصادی رایگان از biquote"""
-    try:
-        # تلاش با endpoint احتمالی biquote
-        url = "https://biquote.io/api/calendar"
-        params = {"importance": "high", "country": "US"}
-        r = requests.get(url, params=params, timeout=15)
-        if r.status_code == 200:
-            return r.json()
     except Exception:
         pass
     return None
@@ -437,7 +423,7 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۸. رویدادهای مهم هفته (Cache + Fallback Static)
+# ۸. رویدادهای مهم هفته (biquote + Cache)
 # ==========================================
 def send_weekly_events(message):
     global events_cache, events_cache_time
@@ -448,11 +434,17 @@ def send_weekly_events(message):
                 bot.reply_to(message, events_cache, parse_mode="Markdown")
                 return
 
-        # ۱. تلاش با biquote
-        cal_data = get_economic_calendar()
-        if cal_data and isinstance(cal_data, list) and len(cal_data) > 0:
+        events = []
+        try:
+            from biquote import Biquote
+            bq = Biquote()
+            events = bq.calendar(importance="high", countries="US")
+        except Exception as e:
+            print(f"خطا biquote calendar: {e}")
+
+        if events and isinstance(events, list) and len(events) > 0:
             lines = ["📅 **رویدادهای مهم اقتصادی هفته (USD)**\n"]
-            for e in cal_data[:15]:
+            for e in events[:15]:
                 title = e.get("title") or e.get("event") or "نامشخص"
                 impact = e.get("importance") or e.get("impact") or "high"
                 date_str = e.get("date") or e.get("time") or ""
@@ -474,38 +466,40 @@ def send_weekly_events(message):
                     f"   • اهمیت: {impact_fa}\n"
                     f"   • پیش‌بینی: {forecast if forecast else '—'} | قبلی: {previous if previous else '—'}\n"
                 )
-            lines.append("\n⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید است.")
+            lines.append("\n⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید است. مدیریت ریسک را جدی بگیرید.")
             text = "\n".join(lines)
-            events_cache = text
-            events_cache_time = now
-            bot.reply_to(message, text, parse_mode="Markdown")
-            return
+        else:
+            # Fallback: لیست ثابت
+            fallback = [
+                "🔹 **PMI تولیدی آمریکا**",
+                "   • زمان (ایران): دوشنبه — ۱۵:۰۰",
+                "   • اهمیت: متوسط | نوسان: پایین-متوسط | خطر: کم",
+                "   • پیش‌بینی: بهتر از انتظار → دلار قوی → طلا نزولی | بدتر → طلا صعودی",
+                "",
+                "🔹 **شاخص اعتماد مصرف‌کننده CB**",
+                "   • زمان (ایران): سه‌شنبه — ۱۸:۰۰",
+                "   • اهمیت: متوسط | نوسان: متوسط | خطر: متوسط",
+                "   • پیش‌بینی: داده ضعیف → طلا صعودی | داده قوی → طلا نزولی",
+                "",
+                "🔹 **تولید ناخالص داخلی (GDP)**",
+                "   • زمان (ایران): چهارشنبه — ۱۶:۳۰",
+                "   • اهمیت: زیاد | نوسان: بالا | خطر: بالا",
+                "   • پیش‌بینی: رشد کمتر از انتظار → طلا صعودی | رشد بیشتر → طلا نزولی",
+                "",
+                "🔹 **شاخص قیمت مصرف‌کننده (CPI) ⚠️**",
+                "   • زمان (ایران): پنجشنبه — ۱۷:۰۰",
+                "   • اهمیت: خیلی زیاد | نوسان: خیلی بالا | خطر: خیلی بالا",
+                "   • پیش‌بینی: تورم بالاتر → افزایش نرخ بهره → دلار قوی → طلا نزولی | تورم کمتر → طلا صعودی",
+                "",
+                "🔹 **آمار اشتغال غیرکشاورزی (NFP) ⚠️**",
+                "   • زمان (ایران): جمعه — ۱۶:۰۰",
+                "   • اهمیت: خیلی زیاد | نوسان: خیلی بالا | خطر: خیلی بالا",
+                "   • پیش‌بینی: NFP قوی → دلار صعودی → طلا نزولی | NFP ضعیف → طلا صعودی",
+                "",
+                "⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید و اسپرد بالاست. از ورود بدون حد ضرر بپرهیزید.",
+            ]
+            text = "📅 **رویدادهای مهم اقتصادی هفته (USD)**\n\n" + "\n".join(fallback)
 
-        # ۲. Fallback: لیست ثابت (در صورت عدم دسترسی به API)
-        fallback_events = [
-            "🔹 **PMI تولیدی آمریکا**",
-            "   • زمان (ایران): دوشنبه — ۱۵:۰۰",
-            "   • اهمیت: متوسط | پیش‌بینی: — | قبلی: —",
-            "",
-            "🔹 **شاخص اعتماد مصرف‌کننده CB**",
-            "   • زمان (ایران): سه‌شنبه — ۱۸:۰۰",
-            "   • اهمیت: متوسط | پیش‌بینی: — | قبلی: —",
-            "",
-            "🔹 **تولید ناخالص داخلی (GDP)**",
-            "   • زمان (ایران): چهارشنبه — ۱۶:۳۰",
-            "   • اهمیت: زیاد | پیش‌بینی: — | قبلی: —",
-            "",
-            "🔹 **شاخص قیمت مصرف‌کننده (CPI) ⚠️**",
-            "   • زمان (ایران): پنجشنبه — ۱۷:۰۰",
-            "   • اهمیت: خیلی زیاد | پیش‌بینی: — | قبلی: —",
-            "",
-            "🔹 **آمار اشتغال غیرکشاورزی (NFP) ⚠️**",
-            "   • زمان (ایران): جمعه — ۱۶:۰۰",
-            "   • اهمیت: خیلی زیاد | پیش‌بینی: — | قبلی: —",
-            "",
-            "⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید است. مدیریت ریسک را جدی بگیرید.",
-        ]
-        text = "📅 **رویدادهای مهم اقتصادی هفته (USD)**\n\n" + "\n".join(fallback_events)
         events_cache = text
         events_cache_time = now
         bot.reply_to(message, text, parse_mode="Markdown")
@@ -623,5 +617,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Menu + Advanced Analysis + Events with Cache)... 🚀")
+    print("Gold Bot is running (24/7 + Menu + Advanced Analysis + Events with Cache + Fallback)... 🚀")
     run_server()
