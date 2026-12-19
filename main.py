@@ -15,7 +15,6 @@ from datetime import datetime, timedelta
 # ۱. تنظیمات
 # ==========================================
 TOKEN = os.getenv("TELEGRAM_TOKEN")
-FINNHUB_KEY = os.getenv("FINNHUB_API_KEY")
 bot = telebot.TeleBot(TOKEN)
 
 MY_CHAT_ID = os.getenv("MY_CHAT_ID", "7232581146")
@@ -420,57 +419,42 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۸. رویدادهای مهم هفته (خودکار از Finnhub)
+# ۸. رویدادهای مهم هفته (رایگان از ForexFactory)
 # ==========================================
 def send_weekly_events(message):
-    if not FINNHUB_KEY:
-        bot.reply_to(message, "⚠️ API Key فینهب تنظیم نشده. لطفاً FINNHUB_API_KEY را در Environment Variables رندر اضافه کن.")
-        return
     try:
-        now = pd.Timestamp.now(tz="Asia/Tehran")
-        from_date = now.strftime("%Y-%m-%d")
-        to_date = (now + timedelta(days=7)).strftime("%Y-%m-%d")
-        url = "https://finnhub.io/api/v1/calendar/economic"
-        params = {"from": from_date, "to": to_date, "token": FINNHUB_KEY}
-        r = requests.get(url, params=params, timeout=15)
+        url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+        r = requests.get(url, timeout=15)
         r.raise_for_status()
-        data = r.json()
-        events = data.get("economicCalendar", [])
-        if not events:
-            bot.reply_to(message, "📅 رویداد مهمی برای هفته آینده یافت نشد.")
-            return
-        # فیلتر: فقط USD و اهمیت بالا/متوسط
-        important = []
-        for e in events:
-            country = (e.get("country") or "").upper()
-            impact = (e.get("impact") or "").lower()
-            if country == "US" and impact in ("high", "medium"):
-                important.append(e)
+        events = r.json()
+        important = [
+            e for e in events
+            if (e.get("country") or "").upper() == "USD"
+            and (e.get("impact") or "").lower() in ("high", "medium")
+        ]
         if not important:
-            bot.reply_to(message, "📅 رویداد مهم USD برای هفته آینده یافت نشد.")
+            bot.reply_to(message, "📅 رویداد مهم USD برای این هفته یافت نشد.")
             return
-        # مرتب‌سازی بر اساس زمان
-        important.sort(key=lambda x: x.get("time", ""))
+        important.sort(key=lambda x: x.get("date", ""))
         lines = ["📅 **رویدادهای مهم اقتصادی هفته (USD)**\n"]
         for e in important[:15]:
-            event_name = e.get("event", "نامشخص")
+            title = e.get("title", "نامشخص")
             impact = (e.get("impact") or "").lower()
-            time_str = e.get("time", "")
-            estimate = e.get("estimate")
-            prev = e.get("prev")
-            # تبدیل زمان UTC به تهران
+            date_str = e.get("date", "")
+            forecast = e.get("forecast")
+            previous = e.get("previous")
             try:
-                dt_utc = datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
-                dt_tehran = dt_utc + timedelta(hours=3, minutes=30)
+                dt_utc = datetime.strptime(date_str, "%Y-%m-%dT%H:%M:%S%z")
+                dt_tehran = dt_utc.astimezone(pd.Timestamp.now(tz="Asia/Tehran").tz)
                 time_tehran = dt_tehran.strftime("%Y-%m-%d %H:%M")
             except Exception:
-                time_tehran = time_str
+                time_tehran = date_str
             impact_fa = "خیلی زیاد ⚠️" if impact == "high" else "متوسط"
             lines.append(
-                f"🔹 **{event_name}**\n"
+                f"🔹 **{title}**\n"
                 f"   • زمان (ایران): {time_tehran}\n"
                 f"   • اهمیت: {impact_fa}\n"
-                f"   • پیش‌بینی: {estimate if estimate is not None else '—'} | قبلی: {prev if prev is not None else '—'}\n"
+                f"   • پیش‌بینی: {forecast if forecast else '—'} | قبلی: {previous if previous else '—'}\n"
             )
         lines.append("\n⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید است. مدیریت ریسک را جدی بگیرید.")
         bot.reply_to(message, "\n".join(lines), parse_mode="Markdown")
@@ -588,5 +572,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Menu + Advanced Analysis + Auto Events)... 🚀")
+    print("Gold Bot is running (24/7 + Menu + Advanced Analysis + Free Events)... 🚀")
     run_server()
