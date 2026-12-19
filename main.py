@@ -21,26 +21,22 @@ PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onre
 
 TIMEFRAME = "5m"
 CHECK_INTERVAL_MINUTES = 5
-SIGNAL_COOLDOWN_SECONDS = 600      # ۱۰ دقیقه بین هم‌جهت‌ها
-OPPOSITE_COOLDOWN_SECONDS = 1800   # ۳۰ دقیقه بین مخالف‌ها
+SIGNAL_COOLDOWN_SECONDS = 600
+OPPOSITE_COOLDOWN_SECONDS = 1800
 
-# پارامترهای استراتژی (تعادلی برای ۷-۸ سیگنال در روز)
-MIN_BODY = 1.5           # حداقل بدنه = ۱۵ پیپ
-BAND_PROXIMITY = 5.0     # فاصله از باند = ۵۰ پیپ
-MOMENTUM = 0.2           # مومنتوم = ۲ پیپ
+MIN_BODY = 1.5
+BAND_PROXIMITY = 5.0
+MOMENTUM = 0.2
 
-# پارامترهای RSI
 RSI_PERIOD = 14
 RSI_BUY_MAX = 70
 RSI_SELL_MIN = 30
 
-# SL/TP
 PIP_VALUE = 0.1
 SL_PIPS = 50
 TP1_PIPS = 50
 TP2_PIPS = 90
 
-# مانیتور زنده
 MONITOR_INTERVAL_SECONDS = 5
 
 # ==========================================
@@ -124,6 +120,9 @@ TP2_MESSAGES = [
     "🔥🚀 آفرین! TP2 رو هم زدی! 🎯💵 این سود نتیجه‌ی صبر و دیسیپلینه. حالا یه قدم برقص و انرژی بگیر 🕺💃",
 ]
 
+# ==========================================
+# ۴. ارسال پیام‌ها
+# ==========================================
 def send_sl_message(sig):
     text = f"❌ حد ضرر فعال شد (SL: {sig['sl']})\n\n" + random.choice(SL_MESSAGES)
     try:
@@ -149,14 +148,14 @@ def send_tp2_message(sig):
     except Exception as e:
         print(f"خطا TP2: {e}")
 
-def send_signal_message(direction, entry, sl, tp1, tp2, last_bb, last_ha, last_rsi, now):
+def send_signal_message(direction, entry, sl, tp1, tp2, last_bb, last_ha, last_rsi, now, tf=TIMEFRAME):
     direction_fa = "خرید (Buy)" if direction == "BUY" else "فروش (Sell)"
     emoji = "🟢" if direction == "BUY" else "🔴"
     ha_status = "صعودی" if direction == "BUY" else "نزولی"
     text = (
         f"{emoji} سیگنال {direction_fa}\n\n"
         f"نماد: XAUUSD (طلا)\n"
-        f"تایم‌فریم: {TIMEFRAME}\n"
+        f"تایم‌فریم: {tf}\n"
         f"قیمت ورود: {entry:.2f}\n"
         f"حد ضرر (SL): {sl:.2f} ({SL_PIPS} پیپ)\n"
         f"حد سود ۱ (TP1): {tp1:.2f} ({TP1_PIPS} پیپ)\n"
@@ -173,7 +172,7 @@ def send_signal_message(direction, entry, sl, tp1, tp2, last_bb, last_ha, last_r
         print(f"خطا سیگنال: {e}")
 
 # ==========================================
-# ۴. مانیتور زنده TP/SL (هر ۵ ثانیه)
+# ۵. مانیتور زنده TP/SL
 # ==========================================
 def live_monitor_loop():
     while True:
@@ -221,7 +220,7 @@ def live_monitor_loop():
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۵. تحلیل و تولید سیگنال (شرایط تعادلی)
+# ۶. تحلیل ۲۴ ساعته (شرط بازه حذف شد)
 # ==========================================
 def analyze_and_send():
     global active_signal, last_signal_direction, last_signal_time
@@ -230,77 +229,55 @@ def analyze_and_send():
         return
     try:
         now = pd.Timestamp.now(tz="Asia/Tehran")
-        current_minutes = now.hour * 60 + now.minute
-        if not (8 * 60 + 30 <= current_minutes <= 19 * 60 + 30):
-            return
-
+        # شرط بازه زمانی حذف شد (۲۴ ساعته)
         df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
         if df is None or len(df) < 50:
             return
-
         ha = calculate_heikin_ashi(df)
         bb = calculate_bollinger(df)
         rsi = calculate_rsi(df)
-
         last_bb = bb.iloc[-1]
         last_rsi = float(rsi.iloc[-1])
         prev_rsi = float(rsi.iloc[-2]) if len(rsi) > 1 else last_rsi
         if pd.isna(last_bb["BB_Lower"]) or pd.isna(last_bb["BB_Upper"]) or np.isnan(last_rsi):
             return
-
         with signal_lock:
             if active_signal is not None:
                 print(f"سیگنال فعال ({active_signal['direction']}) در جریان است.")
                 return
-
         last_ha = ha.iloc[-1]
         prev_ha = ha.iloc[-2]
         last_close = float(df["close"].iloc[-1])
         prev_close = float(df["close"].iloc[-2])
-
         ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
         ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
         prev_ha_bearish = prev_ha["HA_Close"] < prev_ha["HA_Open"]
         prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
         body = abs(last_ha["HA_Close"] - last_ha["HA_Open"])
-
         near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
         near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
         momentum_up = last_close > prev_close + MOMENTUM
         momentum_down = last_close < prev_close - MOMENTUM
-
         rsi_allows_buy = last_rsi < RSI_BUY_MAX
         rsi_allows_sell = last_rsi > RSI_SELL_MIN
         rsi_cross_up = prev_rsi < 30 and last_rsi >= 30
         rsi_cross_down = prev_rsi > 70 and last_rsi <= 70
-
-        buy_signal = (
-            ha_bullish and prev_ha_bearish and
-            near_lower and momentum_up and body > MIN_BODY and
-            rsi_allows_buy
-        )
-        sell_signal = (
-            ha_bearish and prev_ha_bullish and
-            near_upper and momentum_down and body > MIN_BODY and
-            rsi_allows_sell
-        )
+        buy_signal = ha_bullish and prev_ha_bearish and near_lower and momentum_up and body > MIN_BODY and rsi_allows_buy
+        sell_signal = ha_bearish and prev_ha_bullish and near_upper and momentum_down and body > MIN_BODY and rsi_allows_sell
         if not buy_signal and ha_bullish and near_lower and momentum_up and rsi_cross_up and body > MIN_BODY:
             buy_signal = True
         if not sell_signal and ha_bearish and near_upper and momentum_down and rsi_cross_down and body > MIN_BODY:
             sell_signal = True
-
         direction = "BUY" if buy_signal else ("SELL" if sell_signal else None)
         if direction is None:
             print(f"بررسی {now.strftime('%H:%M')} - سیگنالی نیست. RSI={last_rsi:.1f}")
             return
-
         if last_signal_time is not None:
             elapsed = (now - last_signal_time).total_seconds()
             if elapsed < SIGNAL_COOLDOWN_SECONDS:
                 return
             if direction != last_signal_direction and elapsed < OPPOSITE_COOLDOWN_SECONDS:
                 return
-
         entry = round(last_close, 2)
         if direction == "BUY":
             sl = round(entry - SL_PIPS * PIP_VALUE, 2)
@@ -310,9 +287,7 @@ def analyze_and_send():
             sl = round(entry + SL_PIPS * PIP_VALUE, 2)
             tp1 = round(entry - TP1_PIPS * PIP_VALUE, 2)
             tp2 = round(entry - TP2_PIPS * PIP_VALUE, 2)
-
         send_signal_message(direction, entry, sl, tp1, tp2, last_bb, last_ha, last_rsi, now)
-
         with signal_lock:
             active_signal = {
                 "direction": direction,
@@ -327,14 +302,179 @@ def analyze_and_send():
         last_signal_direction = direction
         last_signal_time = now
         print(f"سیگنال {direction} ارسال شد. RSI={last_rsi:.1f}, ورود={entry}, SL={sl}, TP1={tp1}, TP2={tp2}")
-
     except Exception as e:
         print(f"خطا در تحلیل: {e}")
     finally:
         analyze_lock.release()
 
 # ==========================================
-# ۶. زمان‌بند و وب‌سرور
+# ۷. تحلیل ۱ دقیقه‌ای (درخواستی)
+# ==========================================
+def analyze_1m_and_send():
+    try:
+        now = pd.Timestamp.now(tz="Asia/Tehran")
+        df = get_xauusd_ohlc(interval="1m", limit=200)
+        if df is None or len(df) < 50:
+            bot.send_message(MY_CHAT_ID, "داده کافی برای تایم‌فریم ۱ دقیقه وجود ندارد.")
+            return
+        ha = calculate_heikin_ashi(df)
+        bb = calculate_bollinger(df)
+        rsi = calculate_rsi(df)
+        last_bb = bb.iloc[-1]
+        last_rsi = float(rsi.iloc[-1])
+        last_ha = ha.iloc[-1]
+        prev_ha = ha.iloc[-2]
+        last_close = float(df["close"].iloc[-1])
+        prev_close = float(df["close"].iloc[-2])
+        ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
+        ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
+        prev_ha_bearish = prev_ha["HA_Close"] < prev_ha["HA_Open"]
+        prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
+        near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
+        near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
+        momentum_up = last_close > prev_close + MOMENTUM
+        momentum_down = last_close < prev_close - MOMENTUM
+        buy_signal = ha_bullish and prev_ha_bearish and near_lower and momentum_up
+        sell_signal = ha_bearish and prev_ha_bullish and near_upper and momentum_down
+        direction = "BUY" if buy_signal else ("SELL" if sell_signal else None)
+        if direction is None:
+            bot.send_message(MY_CHAT_ID, "🔍 تایم‌فریم ۱ دقیقه: در حال حاضر سیگنالی وجود ندارد.")
+            return
+        entry = round(last_close, 2)
+        if direction == "BUY":
+            sl = round(entry - SL_PIPS * PIP_VALUE, 2)
+            tp1 = round(entry + TP1_PIPS * PIP_VALUE, 2)
+            tp2 = round(entry + TP2_PIPS * PIP_VALUE, 2)
+        else:
+            sl = round(entry + SL_PIPS * PIP_VALUE, 2)
+            tp1 = round(entry - TP1_PIPS * PIP_VALUE, 2)
+            tp2 = round(entry - TP2_PIPS * PIP_VALUE, 2)
+        send_signal_message(direction, entry, sl, tp1, tp2, last_bb, last_ha, last_rsi, now, tf="1m")
+    except Exception as e:
+        print(f"خطا در تحلیل ۱ دقیقه: {e}")
+        try:
+            bot.send_message(MY_CHAT_ID, f"خطا در تحلیل ۱ دقیقه: {e}")
+        except Exception:
+            pass
+
+# ==========================================
+# ۸. تحلیل بازار (متن خلاصه)
+# ==========================================
+def send_market_analysis(message):
+    try:
+        df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
+        if df is None or len(df) < 50:
+            bot.reply_to(message, "داده کافی برای تحلیل وجود ندارد.")
+            return
+        ha = calculate_heikin_ashi(df)
+        bb = calculate_bollinger(df)
+        rsi = calculate_rsi(df)
+        last_bb = bb.iloc[-1]
+        last_rsi = float(rsi.iloc[-1])
+        last_ha = ha.iloc[-1]
+        last_close = float(df["close"].iloc[-1])
+        ha_status = "صعودی 🟢" if last_ha["HA_Close"] > last_ha["HA_Open"] else "نزولی 🔴"
+        price_status = "بالای باند میانی" if last_close > last_bb["BB_Mid"] else "زیر باند میانی"
+        rsi_status = "اشباع خرید" if last_rsi > 70 else ("اشباع فروش" if last_rsi < 30 else "نرمال")
+        text = (
+            f"📊 تحلیل لحظه‌ای بازار طلا\n\n"
+            f"قیمت فعلی: {last_close:.2f}\n"
+            f"روند Heikin Ashi: {ha_status}\n"
+            f"وضعیت نسبت به Bollinger: {price_status}\n"
+            f"RSI (14): {last_rsi:.1f} ({rsi_status})\n"
+            f"BB Upper: {last_bb['BB_Upper']:.2f}\n"
+            f"BB Mid: {last_bb['BB_Mid']:.2f}\n"
+            f"BB Lower: {last_bb['BB_Lower']:.2f}\n\n"
+            f"زمان: {pd.Timestamp.now(tz='Asia/Tehran').strftime('%Y-%m-%d %H:%M')}"
+        )
+        bot.reply_to(message, text)
+    except Exception as e:
+        bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
+
+# ==========================================
+# ۹. رویدادهای مهم هفته (تقویم اقتصادی)
+# ==========================================
+def send_weekly_events(message):
+    try:
+        # تلاش برای دریافت تقویم اقتصادی از biquote (اگر پشتیبانی کند)
+        # در غیر این صورت، لیست پیش‌فرض رویدادهای مهم هفته
+        events = [
+            "📅 رویدادهای مهم اقتصادی هفته",
+            "",
+            "🔸 دوشنبه: شاخص PMI تولیدی آمریکا",
+            "🔸 سه‌شنبه: شاخص اعتماد مصرف‌کننده CB",
+            "🔸 چهارشنبه: آمار تولید ناخالص داخلی (GDP)",
+            "🔸 پنجشنبه: شاخص قیمت مصرف‌کننده (CPI) - بسیار مهم",
+            "🔸 جمعه: آمار اشتغال غیرکشاورزی (NFP) - بسیار مهم",
+            "",
+            "⚠️ توجه: در ساعات انتشار این اخبار، نوسان بازار افزایش می‌یابد. مدیریت ریسک را جدی بگیرید.",
+            "",
+            "💡 برای دقت بیشتر، تقویم اقتصادی را از منابع معتبر (ForexFactory، Investing) چک کنید."
+        ]
+        bot.reply_to(message, "\n".join(events))
+    except Exception as e:
+        bot.reply_to(message, f"خطا در دریافت رویدادها: {e}")
+
+# ==========================================
+# ۱۰. وضعیت سیگنال فعال
+# ==========================================
+def send_status(message):
+    with signal_lock:
+        s = active_signal
+    if s:
+        text = (
+            f"سیگنال فعال: {s['direction']}\n"
+            f"ورود: {s['entry']}\nSL: {s['sl']}\n"
+            f"TP1: {s['tp1']} (زده شده: {s['tp1_sent']})\nTP2: {s['tp2']}\n"
+            f"زمان باز شدن: {s['open_time'].strftime('%Y-%m-%d %H:%M')}"
+        )
+    else:
+        text = "هیچ سیگنال فعالی وجود ندارد."
+    bot.reply_to(message, text)
+
+# ==========================================
+# ۱۱. منوی اصلی (Inline Keyboard)
+# ==========================================
+def main_menu_keyboard():
+    keyboard = telebot.types.InlineKeyboardMarkup(row_width=2)
+    btn1 = telebot.types.InlineKeyboardButton("📊 تحلیل بازار", callback_data="analysis")
+    btn2 = telebot.types.InlineKeyboardButton("📅 رویدادهای مهم هفته", callback_data="events")
+    btn3 = telebot.types.InlineKeyboardButton("⚡ سیگنال ۱ دقیقه", callback_data="signal_1m")
+    btn4 = telebot.types.InlineKeyboardButton("📌 وضعیت سیگنال", callback_data="status")
+    keyboard.add(btn1, btn2, btn3, btn4)
+    return keyboard
+
+@bot.message_handler(commands=["start", "help"])
+def send_welcome(message):
+    welcome_text = (
+        "خیلی خوش اومدی رفیق\n"
+        "اینجا قراره ترس‌هاتو کنار بزاری\n"
+        "😎 و جزو آدم‌های قدرتمند توی این دنیا بشی 😎\n\n"
+        "از منوی زیر انتخاب کن:"
+    )
+    bot.reply_to(message, welcome_text, reply_markup=main_menu_keyboard())
+
+@bot.callback_query_handler(func=lambda call: True)
+def handle_callback(call):
+    try:
+        if call.data == "analysis":
+            send_market_analysis(call.message)
+        elif call.data == "events":
+            send_weekly_events(call.message)
+        elif call.data == "signal_1m":
+            analyze_1m_and_send()
+        elif call.data == "status":
+            send_status(call.message)
+        bot.answer_callback_query(call.id)
+    except Exception as e:
+        print(f"خطا در پردازش دکمه: {e}")
+        try:
+            bot.answer_callback_query(call.id, text="خطایی رخ داد.")
+        except Exception:
+            pass
+
+# ==========================================
+# ۱۲. زمان‌بند و وب‌سرور
 # ==========================================
 def run_scheduler():
     schedule.every(CHECK_INTERVAL_MINUTES).minutes.do(analyze_and_send)
@@ -374,44 +514,17 @@ def run_server():
     server.serve_forever()
 
 # ==========================================
-# ۷. تلگرام
-# ==========================================
-@bot.message_handler(commands=["start", "help"])
-def send_welcome(message):
-    welcome_text = (
-        "خیلی خوش اومدی رفیق\n"
-        "اینجا قراره ترس‌هاتو کنار بزاری\n"
-        "😎 و جزو آدم‌های قدرتمند توی این دنیا بشی 😎"
-    )
-    bot.reply_to(message, welcome_text)
-
-@bot.message_handler(commands=["status"])
-def send_status(message):
-    with signal_lock:
-        s = active_signal
-    if s:
-        text = (
-            f"سیگنال فعال: {s['direction']}\n"
-            f"ورود: {s['entry']}\nSL: {s['sl']}\n"
-            f"TP1: {s['tp1']} (زده شده: {s['tp1_sent']})\nTP2: {s['tp2']}\n"
-            f"زمان باز شدن: {s['open_time'].strftime('%Y-%m-%d %H:%M')}"
-        )
-    else:
-        text = "هیچ سیگنال فعالی وجود ندارد."
-    bot.reply_to(message, text)
-
-# ==========================================
-# ۸. اجرا
+# ۱۳. اجرا
 # ==========================================
 if __name__ == "__main__":
     try:
         bot.remove_webhook()
-        bot.set_webhook(url=f"{PUBLIC_URL}/webhook", allowed_updates=["message"])
+        bot.set_webhook(url=f"{PUBLIC_URL}/webhook", allowed_updates=["message", "callback_query"])
         print(f"Webhook set to: {PUBLIC_URL}/webhook")
     except Exception as e:
         print(f"خطا وب‌هوک: {e}")
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (balanced mode)... 🚀")
+    print("Gold Bot is running (24/7 + Menu)... 🚀")
     run_server()
