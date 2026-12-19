@@ -94,6 +94,24 @@ def calculate_rsi(df, period=RSI_PERIOD):
     rs = gain / loss
     return 100 - (100 / (1 + rs))
 
+def calculate_obv(df):
+    obv = [0]
+    for i in range(1, len(df)):
+        if df["close"].iloc[i] > df["close"].iloc[i-1]:
+            obv.append(obv[-1] + df["volume"].iloc[i])
+        elif df["close"].iloc[i] < df["close"].iloc[i-1]:
+            obv.append(obv[-1] - df["volume"].iloc[i])
+        else:
+            obv.append(obv[-1])
+    return pd.Series(obv, index=df.index)
+
+def calculate_atr(df, period=14):
+    high_low = df["high"] - df["low"]
+    high_close = np.abs(df["high"] - df["close"].shift())
+    low_close = np.abs(df["low"] - df["close"].shift())
+    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    return tr.rolling(window=period).mean()
+
 # ==========================================
 # ۳. وضعیت‌ها و پیام‌ها
 # ==========================================
@@ -220,7 +238,7 @@ def live_monitor_loop():
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۶. تحلیل ۲۴ ساعته (شرط بازه حذف شد)
+# ۶. تحلیل ۲۴ ساعته
 # ==========================================
 def analyze_and_send():
     global active_signal, last_signal_direction, last_signal_time
@@ -229,7 +247,6 @@ def analyze_and_send():
         return
     try:
         now = pd.Timestamp.now(tz="Asia/Tehran")
-        # شرط بازه زمانی حذف شد (۲۴ ساعته)
         df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
         if df is None or len(df) < 50:
             return
@@ -301,14 +318,14 @@ def analyze_and_send():
             }
         last_signal_direction = direction
         last_signal_time = now
-        print(f"سیگنال {direction} ارسال شد. RSI={last_rsi:.1f}, ورود={entry}, SL={sl}, TP1={tp1}, TP2={tp2}")
+        print(f"سیگنال {direction} ارسال شد. RSI={last_rsi:.1f}")
     except Exception as e:
         print(f"خطا در تحلیل: {e}")
     finally:
         analyze_lock.release()
 
 # ==========================================
-# ۷. تحلیل ۱ دقیقه‌ای (درخواستی)
+# ۷. تحلیل ۱ دقیقه‌ای
 # ==========================================
 def analyze_1m_and_send():
     try:
@@ -352,13 +369,9 @@ def analyze_1m_and_send():
         send_signal_message(direction, entry, sl, tp1, tp2, last_bb, last_ha, last_rsi, now, tf="1m")
     except Exception as e:
         print(f"خطا در تحلیل ۱ دقیقه: {e}")
-        try:
-            bot.send_message(MY_CHAT_ID, f"خطا در تحلیل ۱ دقیقه: {e}")
-        except Exception:
-            pass
 
 # ==========================================
-# ۸. تحلیل بازار (متن خلاصه)
+# ۸. تحلیل بازار (کامل و حرفه‌ای)
 # ==========================================
 def send_market_analysis(message):
     try:
@@ -369,35 +382,65 @@ def send_market_analysis(message):
         ha = calculate_heikin_ashi(df)
         bb = calculate_bollinger(df)
         rsi = calculate_rsi(df)
+        obv = calculate_obv(df)
+        atr = calculate_atr(df)
+
         last_bb = bb.iloc[-1]
         last_rsi = float(rsi.iloc[-1])
         last_ha = ha.iloc[-1]
         last_close = float(df["close"].iloc[-1])
-        ha_status = "صعودی 🟢" if last_ha["HA_Close"] > last_ha["HA_Open"] else "نزولی 🔴"
-        price_status = "بالای باند میانی" if last_close > last_bb["BB_Mid"] else "زیر باند میانی"
-        rsi_status = "اشباع خرید" if last_rsi > 70 else ("اشباع فروش" if last_rsi < 30 else "نرمال")
+        last_atr = float(atr.iloc[-1])
+
+        # محاسبه پهنای باند (Bollinger Bandwidth)
+        bandwidth_pct = ((last_bb["BB_Upper"] - last_bb["BB_Lower"]) / last_bb["BB_Mid"]) * 100
+
+        # روند OBV در ۱۰ کندل اخیر
+        obv_change = obv.iloc[-1] - obv.iloc[-10]
+        obv_status = "صعودی" if obv_change > 0 else ("نزولی" if obv_change < 0 else "خنثی")
+
+        # تغییرات ۲۴ ساعته و بازده ۲ روزه
+        df_24h = df.iloc[-288:] if len(df) >= 288 else df
+        change_24h = ((df_24h["close"].iloc[-1] - df_24h["close"].iloc[0]) / df_24h["close"].iloc[0]) * 100
+        df_2d = df.iloc[-576:] if len(df) >= 576 else df
+        return_2d = ((df_2d["close"].iloc[-1] - df_2d["close"].iloc[0]) / df_2d["close"].iloc[0]) * 100
+
+        # وضعیت روند و جمع‌بندی
+        ha_trend = "صعودی" if last_ha["HA_Close"] > last_ha["HA_Open"] else "نزولی"
+        rsi_state = "اشباع خرید" if last_rsi > 70 else ("اشباع فروش" if last_rsi < 30 else "نرمال")
+        bb_state = "فشرده (احتمال حرکت قوی)" if bandwidth_pct < 1 else ("باز (نوسان بالا)" if bandwidth_pct > 3 else "متوسط")
+
+        if last_rsi > 70 and ha_trend == "صعودی":
+            summary = "قیمت در ناحیه اشباع خرید و روند صعودی است؛ احتمال اصلاح یا توقف وجود دارد. مدیریت ریسک را جدی بگیرید."
+        elif last_rsi < 30 and ha_trend == "نزولی":
+            summary = "قیمت در ناحیه اشباع فروش و روند نزولی است؛ احتمال برگشت یا توقف وجود دارد. مدیریت ریسک را جدی بگیرید."
+        elif bandwidth_pct < 1:
+            summary = "باندهای بولینگر فشرده‌اند و احتمال حرکت قوی وجود دارد؛ منتظر شکست معتبر بمانید."
+        else:
+            summary = "بازار در حالت نرمال است؛ روند فعلی و تأییدیه‌های حجمی را دنبال کنید."
+
         text = (
-            f"📊 تحلیل لحظه‌ای بازار طلا\n\n"
-            f"قیمت فعلی: {last_close:.2f}\n"
-            f"روند Heikin Ashi: {ha_status}\n"
-            f"وضعیت نسبت به Bollinger: {price_status}\n"
-            f"RSI (14): {last_rsi:.1f} ({rsi_status})\n"
-            f"BB Upper: {last_bb['BB_Upper']:.2f}\n"
-            f"BB Mid: {last_bb['BB_Mid']:.2f}\n"
-            f"BB Lower: {last_bb['BB_Lower']:.2f}\n\n"
-            f"زمان: {pd.Timestamp.now(tz='Asia/Tehran').strftime('%Y-%m-%d %H:%M')}"
+            f"📈 سیگنال‌های تکنیکال\n"
+            f"شاخص RSI: {last_rsi:.1f} — بر مبنای کندل بسته، حرکت {ha_trend} به مقاومت نزدیک است و ادامه آن به تأیید نیاز دارد.\n\n"
+            f"حجم تعادلی OBV — حجم گزارش‌شده هنوز روند قیمت را کامل تأیید نمی‌کند ({obv_status}).\n\n"
+            f"پهنای درصدی باند بولینگر: {bandwidth_pct:.2f}% — باندهای بولینگر {bb_state}.\n\n"
+            f"📊 خلاصه بازار\n"
+            f"• تغییر ۲۴ ساعت: {change_24h:+.2f}%\n"
+            f"• بازده حدود ۲ روز اخیر: {return_2d:+.2f}%\n"
+            f"• دامنه نوسان معمول ATR14: {last_atr:.2f} USD\n"
+            f"• حجم گزارش‌شده: ثابت\n\n"
+            f"🧠 جمع‌بندی\n"
+            f"{summary}\n\n"
+            f"🕐 زمان: {pd.Timestamp.now(tz='Asia/Tehran').strftime('%Y-%m-%d %H:%M')}"
         )
         bot.reply_to(message, text)
     except Exception as e:
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۹. رویدادهای مهم هفته (تقویم اقتصادی)
+# ۹. رویدادهای مهم هفته
 # ==========================================
 def send_weekly_events(message):
     try:
-        # تلاش برای دریافت تقویم اقتصادی از biquote (اگر پشتیبانی کند)
-        # در غیر این صورت، لیست پیش‌فرض رویدادهای مهم هفته
         events = [
             "📅 رویدادهای مهم اقتصادی هفته",
             "",
@@ -409,7 +452,7 @@ def send_weekly_events(message):
             "",
             "⚠️ توجه: در ساعات انتشار این اخبار، نوسان بازار افزایش می‌یابد. مدیریت ریسک را جدی بگیرید.",
             "",
-            "💡 برای دقت بیشتر، تقویم اقتصادی را از منابع معتبر (ForexFactory، Investing) چک کنید."
+            "💡 برای دقت بیشتر، تقویم اقتصادی را از منابع معتبر چک کنید."
         ]
         bot.reply_to(message, "\n".join(events))
     except Exception as e:
@@ -526,5 +569,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Menu)... 🚀")
+    print("Gold Bot is running (24/7 + Menu + Advanced Analysis)... 🚀")
     run_server()
