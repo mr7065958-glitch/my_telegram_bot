@@ -10,6 +10,7 @@ import telebot.types
 import schedule
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timedelta
+from collections import defaultdict
 
 # ==========================================
 # ۱. تنظیمات
@@ -40,9 +41,8 @@ TP2_PIPS = 90
 
 MONITOR_INTERVAL_SECONDS = 5
 
-events_cache = None
-events_cache_time = None
-EVENTS_CACHE_TTL = 3600
+# تاریخچه سیگنال‌ها برای گزارش‌گیری
+signal_history = []  # لیست دیکشنری‌ها: {time, direction, entry, sl, tp1, tp2, result}
 
 # ==========================================
 # ۲. دریافت داده و اندیکاتورها
@@ -143,12 +143,25 @@ TP2_MESSAGES = [
     "🔥🚀 آفرین! TP2 رو هم زدی! 🎯💵 این سود نتیجه‌ی صبر و دیسیپلینه. حالا یه قدم برقص و انرژی بگیر 🕺💃",
 ]
 
+def record_signal_result(sig, result):
+    """ثبت نتیجه سیگنال در تاریخچه"""
+    signal_history.append({
+        "time": sig.get("open_time", pd.Timestamp.now(tz="Asia/Tehran")),
+        "direction": sig["direction"],
+        "entry": sig["entry"],
+        "sl": sig["sl"],
+        "tp1": sig["tp1"],
+        "tp2": sig["tp2"],
+        "result": result  # "SL", "TP1", "TP2"
+    })
+
 def send_sl_message(sig):
     text = f"❌ حد ضرر فعال شد (SL: {sig['sl']})\n\n" + random.choice(SL_MESSAGES)
     try:
         bot.send_message(MY_CHAT_ID, text)
     except Exception as e:
         print(f"خطا SL: {e}")
+    record_signal_result(sig, "SL")
 
 def send_tp1_message(sig):
     text = (
@@ -167,6 +180,7 @@ def send_tp2_message(sig):
         bot.send_message(MY_CHAT_ID, text)
     except Exception as e:
         print(f"خطا TP2: {e}")
+    record_signal_result(sig, "TP2")
 
 def send_signal_message(direction, entry, sl, tp1, tp2, last_bb, last_ha, last_rsi, now, tf=TIMEFRAME):
     direction_fa = "خرید (Buy)" if direction == "BUY" else "فروش (Sell)"
@@ -423,103 +437,49 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۸. رویدادهای مهم هفته (biquote + Cache + کلیدهای بیشتر)
+# ۸. گزارشات سیگنال (روزانه/هفتگی/ماهانه)
 # ==========================================
-def send_weekly_events(message):
-    global events_cache, events_cache_time
-    try:
-        now = time.time()
-        if events_cache is not None and events_cache_time is not None:
-            if now - events_cache_time < EVENTS_CACHE_TTL:
-                bot.reply_to(message, events_cache, parse_mode="Markdown")
-                return
+def build_signal_report(period):
+    """ساخت گزارش بر اساس بازه زمانی: daily, weekly, monthly"""
+    now = pd.Timestamp.now(tz="Asia/Tehran")
+    if period == "daily":
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        label = "روزانه"
+    elif period == "weekly":
+        start = now - timedelta(days=7)
+        label = "هفتگی"
+    elif period == "monthly":
+        start = now - timedelta(days=30)
+        label = "ماهانه"
+    else:
+        return "بازه نامعتبر."
 
-        events = []
-        try:
-            from biquote import Biquote
-            bq = Biquote()
-            events = bq.calendar(importance="high", countries="US")
-        except Exception as e:
-            print(f"خطا biquote calendar: {e}")
+    # فیلتر سیگنال‌ها بر اساس زمان
+    filtered = [s for s in signal_history if s["time"] >= start]
+    if not filtered:
+        return f"📊 گزارش {label}: هیچ سیگنالی در این بازه ثبت نشده است."
 
-        if events and isinstance(events, list) and len(events) > 0:
-            # لاگ کردن ساختار واقعی اولین رویداد برای دیباگ
-            print("Sample event keys:", list(events[0].keys()))
-            print("Sample event:", events[0])
+    total = len(filtered)
+    sl_count = sum(1 for s in filtered if s["result"] == "SL")
+    tp2_count = sum(1 for s in filtered if s["result"] == "TP2")
+    tp1_count = sum(1 for s in filtered if s["result"] == "TP1")
+    win_rate = ((tp1_count + tp2_count) / total * 100) if total > 0 else 0
 
-            lines = ["📅 **رویدادهای مهم اقتصادی هفته (USD)**\n"]
-            for e in events[:15]:
-                title = (
-                    e.get("title")
-                    or e.get("event")
-                    or e.get("name")
-                    or e.get("event_name")
-                    or e.get("title_fa")
-                    or e.get("description")
-                    or e.get("event_title")
-                    or e.get("subject")
-                    or e.get("name_fa")
-                    or e.get("eventName")
-                    or "نامشخص"
-                )
-                impact = e.get("importance") or e.get("impact") or e.get("importance_level") or "high"
-                date_str = e.get("date") or e.get("time") or e.get("datetime") or e.get("event_time") or ""
-                forecast = e.get("forecast") or e.get("estimate")
-                previous = e.get("previous") or e.get("prev")
-                try:
-                    if isinstance(date_str, (int, float)):
-                        dt_utc = pd.Timestamp(date_str, unit="ms", tz="UTC")
-                    else:
-                        dt_utc = pd.to_datetime(date_str, utc=True)
-                    dt_tehran = dt_utc.tz_convert("Asia/Tehran")
-                    time_tehran = dt_tehran.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    time_tehran = str(date_str)
-                impact_fa = "خیلی زیاد ⚠️" if str(impact).lower() == "high" else "متوسط"
-                lines.append(
-                    f"🔹 **{title}**\n"
-                    f"   • زمان (ایران): {time_tehran}\n"
-                    f"   • اهمیت: {impact_fa}\n"
-                    f"   • پیش‌بینی: {forecast if forecast else '—'} | قبلی: {previous if previous else '—'}\n"
-                )
-            lines.append("\n⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید است. مدیریت ریسک را جدی بگیرید.")
-            text = "\n".join(lines)
-        else:
-            fallback = [
-                "🔹 **PMI تولیدی آمریکا**",
-                "   • زمان (ایران): دوشنبه — ۱۵:۰۰",
-                "   • اهمیت: متوسط | نوسان: پایین-متوسط | خطر: کم",
-                "   • پیش‌بینی: بهتر از انتظار → دلار قوی → طلا نزولی | بدتر → طلا صعودی",
-                "",
-                "🔹 **شاخص اعتماد مصرف‌کننده CB**",
-                "   • زمان (ایران): سه‌شنبه — ۱۸:۰۰",
-                "   • اهمیت: متوسط | نوسان: متوسط | خطر: متوسط",
-                "   • پیش‌بینی: داده ضعیف → طلا صعودی | داده قوی → طلا نزولی",
-                "",
-                "🔹 **تولید ناخالص داخلی (GDP)**",
-                "   • زمان (ایران): چهارشنبه — ۱۶:۳۰",
-                "   • اهمیت: زیاد | نوسان: بالا | خطر: بالا",
-                "   • پیش‌بینی: رشد کمتر از انتظار → طلا صعودی | رشد بیشتر → طلا نزولی",
-                "",
-                "🔹 **شاخص قیمت مصرف‌کننده (CPI) ⚠️**",
-                "   • زمان (ایران): پنجشنبه — ۱۷:۰۰",
-                "   • اهمیت: خیلی زیاد | نوسان: خیلی بالا | خطر: خیلی بالا",
-                "   • پیش‌بینی: تورم بالاتر → افزایش نرخ بهره → دلار قوی → طلا نزولی | تورم کمتر → طلا صعودی",
-                "",
-                "🔹 **آمار اشتغال غیرکشاورزی (NFP) ⚠️**",
-                "   • زمان (ایران): جمعه — ۱۶:۰۰",
-                "   • اهمیت: خیلی زیاد | نوسان: خیلی بالا | خطر: خیلی بالا",
-                "   • پیش‌بینی: NFP قوی → دلار صعودی → طلا نزولی | NFP ضعیف → طلا صعودی",
-                "",
-                "⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید و اسپرد بالاست. از ورود بدون حد ضرر بپرهیزید.",
-            ]
-            text = "📅 **رویدادهای مهم اقتصادی هفته (USD)**\n\n" + "\n".join(fallback)
+    # تفکیک خرید و فروش
+    buy_count = sum(1 for s in filtered if s["direction"] == "BUY")
+    sell_count = sum(1 for s in filtered if s["direction"] == "SELL")
 
-        events_cache = text
-        events_cache_time = now
-        bot.reply_to(message, text, parse_mode="Markdown")
-    except Exception as e:
-        bot.reply_to(message, f"خطا در دریافت رویدادها: {e}")
+    text = (
+        f"📊 **گزارش {label} سیگنال‌ها**\n\n"
+        f"• تعداد کل سیگنال‌ها: {total}\n"
+        f"• خرید (BUY): {buy_count} | فروش (SELL): {sell_count}\n"
+        f"• به TP2 رسیدن: {tp2_count} ✅\n"
+        f"• به TP1 رسیدن: {tp1_count} 🎯\n"
+        f"• حد ضرر خوردن: {sl_count} ❌\n"
+        f"• نرخ برد تقریبی: {win_rate:.1f}%\n\n"
+        f"🕐 زمان گزارش: {now.strftime('%Y-%m-%d %H:%M')}"
+    )
+    return text
 
 # ==========================================
 # ۹. وضعیت سیگنال فعال
@@ -539,14 +499,14 @@ def send_status(message):
     bot.reply_to(message, text)
 
 # ==========================================
-# ۱۰. منوی اصلی
+# ۱۰. منوی اصلی (Reply Keyboard - روی کیبورد گوشی)
 # ==========================================
-def main_menu_keyboard():
-    keyboard = telebot.types.InlineKeyboardMarkup(row_width=2)
-    btn1 = telebot.types.InlineKeyboardButton("📊 تحلیل بازار", callback_data="analysis")
-    btn2 = telebot.types.InlineKeyboardButton("📅 رویدادهای مهم هفته", callback_data="events")
-    btn3 = telebot.types.InlineKeyboardButton("⚡ سیگنال ۱ دقیقه", callback_data="signal_1m")
-    btn4 = telebot.types.InlineKeyboardButton("📌 وضعیت سیگنال", callback_data="status")
+def main_reply_keyboard():
+    keyboard = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    btn1 = telebot.types.KeyboardButton("📊 تحلیل بازار")
+    btn2 = telebot.types.KeyboardButton("📈 گزارشات سیگنال‌ها")
+    btn3 = telebot.types.KeyboardButton("⚡ سیگنال ۱ دقیقه")
+    btn4 = telebot.types.KeyboardButton("📌 وضعیت سیگنال")
     keyboard.add(btn1, btn2, btn3, btn4)
     return keyboard
 
@@ -555,25 +515,46 @@ def send_welcome(message):
     welcome_text = (
         "خیلی خوش اومدی رفیق\n"
         "اینجا قراره ترس‌هاتو کنار بزاری\n"
-        "😎 و جزو آدم‌های قدرتمند توی این دنیا بشی 😎\n\n"
-        "از منوی زیر انتخاب کن:"
+        "😎 و جزو آدم‌های قدرتمند توی این دنیا بشی 😎"
     )
-    bot.reply_to(message, welcome_text, reply_markup=main_menu_keyboard())
+    bot.reply_to(message, welcome_text, reply_markup=main_reply_keyboard())
 
-@bot.callback_query_handler(func=lambda call: True)
-def handle_callback(call):
+@bot.message_handler(func=lambda msg: msg.text == "📊 تحلیل بازار")
+def handle_analysis(message):
+    send_market_analysis(message)
+
+@bot.message_handler(func=lambda msg: msg.text == "📈 گزارشات سیگنال‌ها")
+def handle_reports_menu(message):
+    keyboard = telebot.types.InlineKeyboardMarkup(row_width=3)
+    btn_daily = telebot.types.InlineKeyboardButton("📅 گزارش روزانه", callback_data="rep_daily")
+    btn_weekly = telebot.types.InlineKeyboardButton("🗓 گزارش هفتگی", callback_data="rep_weekly")
+    btn_monthly = telebot.types.InlineKeyboardButton("📆 گزارش ماهانه", callback_data="rep_monthly")
+    keyboard.add(btn_daily, btn_weekly, btn_monthly)
+    bot.reply_to(message, "نوع گزارش را انتخاب کن:", reply_markup=keyboard)
+
+@bot.message_handler(func=lambda msg: msg.text == "⚡ سیگنال ۱ دقیقه")
+def handle_signal_1m(message):
+    analyze_1m_and_send()
+
+@bot.message_handler(func=lambda msg: msg.text == "📌 وضعیت سیگنال")
+def handle_status(message):
+    send_status(message)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("rep_"))
+def handle_report_callback(call):
     try:
-        if call.data == "analysis":
-            send_market_analysis(call.message)
-        elif call.data == "events":
-            send_weekly_events(call.message)
-        elif call.data == "signal_1m":
-            analyze_1m_and_send()
-        elif call.data == "status":
-            send_status(call.message)
+        if call.data == "rep_daily":
+            text = build_signal_report("daily")
+        elif call.data == "rep_weekly":
+            text = build_signal_report("weekly")
+        elif call.data == "rep_monthly":
+            text = build_signal_report("monthly")
+        else:
+            text = "بازه نامعتبر."
         bot.answer_callback_query(call.id)
+        bot.send_message(MY_CHAT_ID, text)
     except Exception as e:
-        print(f"خطا در پردازش دکمه: {e}")
+        print(f"خطا در پردازش گزارش: {e}")
         try:
             bot.answer_callback_query(call.id, text="خطایی رخ داد.")
         except Exception:
@@ -632,5 +613,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Menu + Advanced Analysis + Events with Cache + Fallback)... 🚀")
+    print("Gold Bot is running (24/7 + Reply Keyboard + Reports + Analysis)... 🚀")
     run_server()
