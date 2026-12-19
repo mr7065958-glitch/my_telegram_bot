@@ -40,6 +40,11 @@ TP2_PIPS = 90
 
 MONITOR_INTERVAL_SECONDS = 5
 
+# کش رویدادها
+events_cache = None
+events_cache_time = None
+EVENTS_CACHE_TTL = 3600  # ۱ ساعت
+
 # ==========================================
 # ۲. دریافت داده و اندیکاتورها
 # ==========================================
@@ -419,14 +424,22 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۸. رویدادهای مهم هفته (رایگان از ForexFactory)
+# ۸. رویدادهای مهم هفته (با Cache)
 # ==========================================
 def send_weekly_events(message):
+    global events_cache, events_cache_time
     try:
+        now = time.time()
+        if events_cache is not None and events_cache_time is not None:
+            if now - events_cache_time < EVENTS_CACHE_TTL:
+                bot.reply_to(message, events_cache, parse_mode="Markdown")
+                return
+
         url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
         r = requests.get(url, timeout=15)
         r.raise_for_status()
         events = r.json()
+
         important = [
             e for e in events
             if (e.get("country") or "").upper() == "USD"
@@ -435,6 +448,7 @@ def send_weekly_events(message):
         if not important:
             bot.reply_to(message, "📅 رویداد مهم USD برای این هفته یافت نشد.")
             return
+
         important.sort(key=lambda x: x.get("date", ""))
         lines = ["📅 **رویدادهای مهم اقتصادی هفته (USD)**\n"]
         for e in important[:15]:
@@ -457,7 +471,11 @@ def send_weekly_events(message):
                 f"   • پیش‌بینی: {forecast if forecast else '—'} | قبلی: {previous if previous else '—'}\n"
             )
         lines.append("\n⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید است. مدیریت ریسک را جدی بگیرید.")
-        bot.reply_to(message, "\n".join(lines), parse_mode="Markdown")
+        text = "\n".join(lines)
+
+        events_cache = text
+        events_cache_time = now
+        bot.reply_to(message, text, parse_mode="Markdown")
     except Exception as e:
         bot.reply_to(message, f"خطا در دریافت رویدادها: {e}")
 
@@ -572,5 +590,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Menu + Advanced Analysis + Free Events)... 🚀")
+    print("Gold Bot is running (24/7 + Menu + Advanced Analysis + Free Events + Cache)... 🚀")
     run_server()
