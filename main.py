@@ -423,7 +423,7 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۸. رویدادهای مهم هفته (biquote + Cache)
+# ۸. رویدادهای مهم هفته (biquote + Cache + کلیدهای بیشتر)
 # ==========================================
 def send_weekly_events(message):
     global events_cache, events_cache_time
@@ -443,13 +443,29 @@ def send_weekly_events(message):
             print(f"خطا biquote calendar: {e}")
 
         if events and isinstance(events, list) and len(events) > 0:
+            # لاگ کردن ساختار واقعی اولین رویداد برای دیباگ
+            print("Sample event keys:", list(events[0].keys()))
+            print("Sample event:", events[0])
+
             lines = ["📅 **رویدادهای مهم اقتصادی هفته (USD)**\n"]
             for e in events[:15]:
-                title = e.get("title") or e.get("event") or "نامشخص"
-                impact = e.get("importance") or e.get("impact") or "high"
-                date_str = e.get("date") or e.get("time") or ""
-                forecast = e.get("forecast")
-                previous = e.get("previous")
+                title = (
+                    e.get("title")
+                    or e.get("event")
+                    or e.get("name")
+                    or e.get("event_name")
+                    or e.get("title_fa")
+                    or e.get("description")
+                    or e.get("event_title")
+                    or e.get("subject")
+                    or e.get("name_fa")
+                    or e.get("eventName")
+                    or "نامشخص"
+                )
+                impact = e.get("importance") or e.get("impact") or e.get("importance_level") or "high"
+                date_str = e.get("date") or e.get("time") or e.get("datetime") or e.get("event_time") or ""
+                forecast = e.get("forecast") or e.get("estimate")
+                previous = e.get("previous") or e.get("prev")
                 try:
                     if isinstance(date_str, (int, float)):
                         dt_utc = pd.Timestamp(date_str, unit="ms", tz="UTC")
@@ -469,7 +485,6 @@ def send_weekly_events(message):
             lines.append("\n⚠️ **هشدار:** در دقایق انتشار این اخبار، نوسان شدید است. مدیریت ریسک را جدی بگیرید.")
             text = "\n".join(lines)
         else:
-            # Fallback: لیست ثابت
             fallback = [
                 "🔹 **PMI تولیدی آمریکا**",
                 "   • زمان (ایران): دوشنبه — ۱۵:۰۰",
