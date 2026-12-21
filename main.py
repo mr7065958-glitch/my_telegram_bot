@@ -43,7 +43,6 @@ TP1_PIPS = 30
 TP2_PIPS = 60
 TP3_PIPS = 90
 
-# سطوح سیگنال تضمینی
 GUARANTEED_SL_PIPS = 50
 GUARANTEED_TP1_PIPS = 50
 GUARANTEED_TP2_PIPS = 100
@@ -51,7 +50,7 @@ GUARANTEED_TP2_PIPS = 100
 MONITOR_INTERVAL_SECONDS = 5
 
 signal_history = []
-active_signals = {}  # {"5m": {...}, "1m": {...}, "guaranteed": {...}}
+active_signals = {}
 
 # ==========================================
 # ۲. دریافت داده و اندیکاتورها
@@ -201,13 +200,14 @@ def send_tp3_message(sig):
     send_to_user_and_channel(text)
     record_signal_result(sig, "TP3")
 
-def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, strength=None):
+def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, strength="متوسط"):
     direction_fa = "خرید (Buy)" if direction == "BUY" else "فروش (Sell)"
     emoji = "🟢" if direction == "BUY" else "🔴"
+    strength_emoji = {"ضعیف": "🟡", "متوسط": "🟠", "قوی": "🔵"}.get(strength, "🟠")
     text = (
         f"{emoji} سیگنال {direction_fa}\n\n"
         f"نماد: XAUUSD (طلا)\n"
-        f"تایم‌فریم: {tf}\n"
+        f"قدرت سیگنال: {strength_emoji} {strength}\n"
         f"⚪ قیمت ورود: {entry:.2f}\n\n"
         f"🔴 SL: {sl:.2f}\n\n"
         f"🟢 TP1: {tp1:.2f}\n\n"
@@ -218,7 +218,7 @@ def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, 
     send_to_user_and_channel(text)
 
 # ==========================================
-# ۴. مانیتور زنده TP/SL (برای همه سیگنال‌ها)
+# ۴. مانیتور زنده TP/SL
 # ==========================================
 def live_monitor_loop():
     while True:
@@ -483,7 +483,7 @@ def analyze_1m_and_send():
         print(f"خطا در تحلیل ۱ دقیقه: {e}")
 
 # ==========================================
-# ۷. سیگنال تضمینی (فقط با تأییدیه کامل)
+# ۷. سیگنال تضمینی
 # ==========================================
 def analyze_guaranteed_and_send(message):
     try:
@@ -531,7 +531,6 @@ def analyze_guaranteed_and_send(message):
         if last_rsi < RSI_BUY_MAX: buy_confirmations += 1
         if last_rsi > RSI_SELL_MIN: sell_confirmations += 1
 
-        # شرط تضمینی: همه تأییدیه‌ها (۷ از ۷)
         if buy_confirmations >= 7:
             direction = "BUY"
         elif sell_confirmations >= 7:
@@ -554,13 +553,12 @@ def analyze_guaranteed_and_send(message):
             sl = round(entry + GUARANTEED_SL_PIPS * PIP_VALUE, 2)
             tp1 = round(entry - GUARANTEED_TP1_PIPS * PIP_VALUE, 2)
             tp2 = round(entry - GUARANTEED_TP2_PIPS * PIP_VALUE, 2)
-        # سیگنال تضمینی فقط تا TP2 (بدون TP3)
         direction_fa = "خرید (Buy)" if direction == "BUY" else "فروش (Sell)"
         emoji = "🟢" if direction == "BUY" else "🔴"
         text = (
             f"{emoji} سیگنال تضمینی {direction_fa}\n\n"
             f"نماد: XAUUSD (طلا)\n"
-            f"تایم‌فریم: {TIMEFRAME}\n"
+            f"قدرت سیگنال: 🔵 قوی\n"
             f"⚪ قیمت ورود: {entry:.2f}\n\n"
             f"🔴 SL: {sl:.2f}\n\n"
             f"🟢 TP1: {tp1:.2f}\n\n"
@@ -685,7 +683,7 @@ def build_signal_report(period):
     return text
 
 # ==========================================
-# ۱۰. منوی اصلی (Reply Keyboard)
+# ۱۰. منوی اصلی
 # ==========================================
 def main_reply_keyboard():
     keyboard = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
@@ -800,4 +798,4 @@ if __name__ == "__main__":
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
     print("Gold Bot is running (24/7 + Channel + Multi-Monitor + Guaranteed Signal)... 🚀")
-    run_server().
+    run_server()
