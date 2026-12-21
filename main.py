@@ -26,7 +26,6 @@ CHECK_INTERVAL_MINUTES = 5
 SIGNAL_COOLDOWN_SECONDS = 600
 OPPOSITE_COOLDOWN_SECONDS = 1800
 
-# بازه سیگنال ۵ دقیقه (۹ صبح تا ۹ شب)
 SIGNAL_5M_START_HOUR = 9
 SIGNAL_5M_END_HOUR = 21
 
@@ -166,7 +165,7 @@ def record_signal_result(sig, result):
         "tp2": sig["tp2"],
         "tp3": sig.get("tp3", 0),
         "result": result,
-        "source": sig.get("source", "5m")  # ذخیره منبع سیگنال (5m/1m/guaranteed)
+        "source": sig.get("source", "5m")
     })
 
 def send_to_user_and_channel(text):
@@ -242,7 +241,6 @@ def live_monitor_loop():
             for key, sig in signals_copy.items():
                 direction = sig["direction"]
                 sl, tp1, tp2, tp3 = sig["sl"], sig["tp1"], sig["tp2"], sig.get("tp3", 0)
-                # اگر سیگنال به TP1 یا TP2 رسیده باشه، دیگه SL رو چک نکن
                 already_profitable = sig.get("tp1_sent", False) or sig.get("tp2_sent", False)
                 hit = None
                 if direction == "BUY":
@@ -294,7 +292,6 @@ def analyze_and_send():
         return
     try:
         now = pd.Timestamp.now(tz="Asia/Tehran")
-        # بازه ۹ صبح تا ۹ شب
         if not (SIGNAL_5M_START_HOUR <= now.hour < SIGNAL_5M_END_HOUR):
             print(f"خارج از بازه سیگنال ۵ دقیقه ({now.strftime('%H:%M')})")
             return
@@ -602,7 +599,7 @@ def analyze_guaranteed_and_send(message):
             pass
 
 # ==========================================
-# ۸. تحلیل بازار (جامع و حرفه‌ای)
+# ۸. تحلیل بازار (جامع)
 # ==========================================
 def send_market_analysis(message):
     try:
@@ -610,7 +607,6 @@ def send_market_analysis(message):
         if df is None or len(df) < 50:
             bot.reply_to(message, "داده کافی برای تحلیل وجود ندارد.")
             return
-        # محاسبه اندیکاتورهای لازم
         ha = calculate_heikin_ashi(df)
         bb = calculate_bollinger(df)
         rsi = calculate_rsi(df)
@@ -622,8 +618,6 @@ def send_market_analysis(message):
         last_close = float(df["close"].iloc[-1])
         last_atr = float(atr.iloc[-1])
 
-        # تشخیص روند فعلی
-        # بر اساس شیب میانگین متحرک و وضعیت HA
         sma20 = df["close"].rolling(20).mean()
         slope = sma20.iloc[-1] - sma20.iloc[-5]
         ha_bull = last_ha["HA_Close"] > last_ha["HA_Open"]
@@ -636,8 +630,6 @@ def send_market_analysis(message):
         else:
             trend = "رنج / در حال تصمیم‌گیری"
 
-        # پیش‌بینی ۳ تا ۶ ساعت آینده بر اساس امتیازدهی
-        # از ترکیب RSI، OBV، مومنتوم و Bollinger
         score = 0
         if last_rsi > 60: score += 2
         elif last_rsi < 40: score -= 2
@@ -646,7 +638,6 @@ def send_market_analysis(message):
         elif obv_change < 0: score -= 1
         if last_close > sma20.iloc[-1]: score += 1
         else: score -= 1
-        # نوسان
         if score >= 3:
             prediction = "احتمال بالای حرکت صعودی در ۳ تا ۶ ساعت آینده"
         elif score <= -3:
@@ -654,12 +645,10 @@ def send_market_analysis(message):
         else:
             prediction = "احتمال حرکت دوطرفه یا رنج در ۳ تا ۶ ساعت آینده"
 
-        # سطوح حمایت و مقاومت (سقف/کف‌های اخیر)
         recent = df.iloc[-50:]
         support = float(recent["low"].min())
         resistance = float(recent["high"].max())
 
-        # وضعیت برگشت یا شکست
         if trend.startswith("رنج"):
             break_direction = "احتمال شکست از بالا (با توجه به نزدیکی به مقاومت)" if last_close > (support + resistance) / 2 else "احتمال شکست از پایین (با توجه به نزدیکی به حمایت)"
             reversal = break_direction
@@ -690,28 +679,27 @@ def send_market_analysis(message):
 # ==========================================
 def build_signal_report(period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
-    # تعیین بازه و شرط زمانی
     if period == "daily":
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        label = "روزانه"
-        # فقط از ساعت ۹ شب به بعد
-        if now.hour < 21:
+        # بازه: از ۹ شب همون روز تا ۹ صبح روز بعد
+        # اگه الان بین ۹ شب تا ۹ صبح هستیم، گزارش «امروز» رو بده
+        # تعیین شروع بازه: اگر ساعت >= 21، شروع = امروز 9 شب؛ اگر ساعت < 9، شروع = دیروز 9 شب
+        if now.hour >= 21:
+            start = now.replace(hour=21, minute=0, second=0, microsecond=0)
+        elif now.hour < 9:
+            start = (now - timedelta(days=1)).replace(hour=21, minute=0, second=0, microsecond=0)
+        else:
+            # بین ۹ صبح تا ۹ شب: گزارش امروز هنوز آماده نیست
             return "⏳ هنوز زمان گزارش روزانه نرسیده (بعد از ساعت ۹ شب امتحان کن)."
+        label = "روزانه"
     elif period == "weekly":
-        # بازه از دوشنبه تا ۹ شب جمعه
-        # محاسبه دوشنبه هفته جاری
-        days_since_monday = now.weekday()  # 0=Monday, 6=Sunday
+        days_since_monday = now.weekday()
         monday = now - timedelta(days=days_since_monday)
         monday = monday.replace(hour=0, minute=0, second=0, microsecond=0)
         start = monday
         label = "هفتگی"
-        # شرط: فقط بعد از ۹ شب جمعه
-        # جمعه = weekday 4
         if not (now.weekday() == 4 and now.hour >= 21) and now.weekday() < 4:
             return "⏳ هنوز زمان گزارش هفتگی نرسیده (بعد از ۹ شب جمعه امتحان کن)."
-        # اگه روز شنبه یا یکشنبه باشه، هفته گذشته کامل شده
         if now.weekday() in (5, 6):
-            # هفته قبل: دوشنبه تا جمعه گذشته
             start = monday - timedelta(days=7)
     else:
         return "بازه نامعتبر."
@@ -726,20 +714,15 @@ def build_signal_report(period):
     tp1_count = sum(1 for s in filtered if s["result"] == "TP1")
     tp2_count = sum(1 for s in filtered if s["result"] == "TP2")
     tp3_count = sum(1 for s in filtered if s["result"] == "TP3")
-    win_rate = ((tp1_count + tp2_count + tp3_count) / total * 100) if total > 0 else 0
-    buy_count = sum(1 for s in filtered if s["direction"] == "BUY")
-    sell_count = sum(1 for s in filtered if s["direction"] == "SELL")
 
+    # فرمت جدید خروجی
     text = (
-        f"📊 **گزارش {label} سیگنال‌ها (۵ دقیقه‌ای)**\n\n"
-        f"• تعداد کل سیگنال‌ها: {total}\n"
-        f"• خرید (BUY): {buy_count} | فروش (SELL): {sell_count}\n"
-        f"• TP3: {tp3_count} ✅\n"
-        f"• TP2: {tp2_count} 🎯\n"
-        f"• TP1: {tp1_count} 🎯\n"
-        f"• SL: {sl_count} ❌\n"
-        f"• نرخ برد تقریبی: {win_rate:.1f}%\n\n"
-        f"🕐 زمان گزارش: {now.strftime('%Y-%m-%d %H:%M')}"
+        f"📊 گزارش {label} سیگنال‌ها\n\n"
+        f"✅️ TARGET : {tp1_count + tp2_count + tp3_count}\n"
+        f"❌️ SL : {sl_count}\n"
+        f"✅️ Tp 1 : {tp1_count}\n"
+        f"✅️ TP 2 : {tp2_count}\n"
+        f"✅️ TP 3 : {tp3_count}"
     )
     return text
 
