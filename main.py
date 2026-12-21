@@ -35,7 +35,7 @@ RSI_BUY_MAX = 70
 RSI_SELL_MIN = 30
 
 OBV_LOOKBACK = 10
-MIN_ATR = 1.2   # سازگار با استاپ ۳۰ پیپ
+MIN_ATR = 0.8  # ملایم‌تر شده (قبلاً 1.2 بود)
 
 PIP_VALUE = 0.1
 SL_PIPS = 30
@@ -196,14 +196,16 @@ def send_tp3_message(sig):
     send_to_user_and_channel(text)
     record_signal_result(sig, "TP3")
 
-def send_signal_message(direction, entry, sl, tp1, tp2, tp3, last_bb, last_ha, last_rsi, now, tf=TIMEFRAME):
+def send_signal_message(direction, entry, sl, tp1, tp2, tp3, last_bb, last_ha, last_rsi, now, tf=TIMEFRAME, strength="متوسط"):
     direction_fa = "خرید (Buy)" if direction == "BUY" else "فروش (Sell)"
     emoji = "🟢" if direction == "BUY" else "🔴"
     ha_status = "صعودی" if direction == "BUY" else "نزولی"
+    strength_emoji = {"ضعیف": "🟡", "متوسط": "🟠", "قوی": "🔵"}.get(strength, "🟠")
     text = (
         f"{emoji} سیگنال {direction_fa}\n\n"
         f"نماد: XAUUSD (طلا)\n"
         f"تایم‌فریم: {tf}\n"
+        f"قدرت سیگنال: {strength_emoji} {strength}\n"
         f"قیمت ورود: {entry:.2f}\n"
         f"حد ضرر (SL): {sl:.2f} ({SL_PIPS} پیپ)\n"
         f"حد سود ۱ (TP1): {tp1:.2f} ({TP1_PIPS} پیپ)\n"
@@ -274,7 +276,7 @@ def live_monitor_loop():
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۵. تحلیل ۲۴ ساعته (با فیلتر OBV و ATR)
+# ۵. تحلیل ۲۴ ساعته (تایم‌فریم ۵ دقیقه - ملایم با امتیازدهی)
 # ==========================================
 def analyze_and_send():
     global active_signal, last_signal_direction, last_signal_time
@@ -292,54 +294,71 @@ def analyze_and_send():
         atr = calculate_atr(df)
         last_bb = bb.iloc[-1]
         last_rsi = float(rsi.iloc[-1])
-        prev_rsi = float(rsi.iloc[-2]) if len(rsi) > 1 else last_rsi
         last_atr = float(atr.iloc[-1]) if not pd.isna(atr.iloc[-1]) else 0
         if pd.isna(last_bb["BB_Lower"]) or pd.isna(last_bb["BB_Upper"]) or np.isnan(last_rsi):
             return
         with signal_lock:
             if active_signal is not None:
                 return
-        # فیلتر ATR
+        # فیلتر ATR ملایم‌تر (فقط ATR خیلی پایین رد می‌شه)
         if last_atr < MIN_ATR:
             print(f"ATR پایین ({last_atr:.2f}) - سیگنال صادر نمی‌شود.")
             return
-        obv_change = obv.iloc[-1] - obv.iloc[-OBV_LOOKBACK]
-        obv_bullish = obv_change > 0
-        obv_bearish = obv_change < 0
         last_ha = ha.iloc[-1]
         prev_ha = ha.iloc[-2]
         last_close = float(df["close"].iloc[-1])
         prev_close = float(df["close"].iloc[-2])
+        obv_change = obv.iloc[-1] - obv.iloc[-OBV_LOOKBACK]
+        obv_bullish = obv_change > 0
+        obv_bearish = obv_change < 0
         ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
         ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
         prev_ha_bearish = prev_ha["HA_Close"] < prev_ha["HA_Open"]
         prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
-        body = abs(last_ha["HA_Close"] - last_ha["HA_Open"])
         near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
         near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
         momentum_up = last_close > prev_close + MOMENTUM
         momentum_down = last_close < prev_close - MOMENTUM
-        rsi_allows_buy = last_rsi < RSI_BUY_MAX
-        rsi_allows_sell = last_rsi > RSI_SELL_MIN
-        rsi_cross_up = prev_rsi < 30 and last_rsi >= 30
-        rsi_cross_down = prev_rsi > 70 and last_rsi <= 70
-        buy_signal = (
-            ha_bullish and prev_ha_bearish and
-            near_lower and momentum_up and body > MIN_BODY and
-            rsi_allows_buy and obv_bullish
-        )
-        sell_signal = (
-            ha_bearish and prev_ha_bullish and
-            near_upper and momentum_down and body > MIN_BODY and
-            rsi_allows_sell and obv_bearish
-        )
-        if not buy_signal and ha_bullish and near_lower and momentum_up and rsi_cross_up and body > MIN_BODY and obv_bullish:
-            buy_signal = True
-        if not sell_signal and ha_bearish and near_upper and momentum_down and rsi_cross_down and body > MIN_BODY and obv_bearish:
-            sell_signal = True
-        direction = "BUY" if buy_signal else ("SELL" if sell_signal else None)
-        if direction is None:
+        body = abs(last_ha["HA_Close"] - last_ha["HA_Open"])
+
+        # امتیازدهی تأییدیه‌ها برای خرید
+        buy_confirmations = 0
+        if ha_bullish: buy_confirmations += 1
+        if prev_ha_bearish and ha_bullish: buy_confirmations += 1
+        if near_lower: buy_confirmations += 1
+        if momentum_up: buy_confirmations += 1
+        if obv_bullish: buy_confirmations += 1
+        if body > MIN_BODY: buy_confirmations += 1
+        if last_rsi < RSI_BUY_MAX: buy_confirmations += 1
+
+        # امتیازدهی تأییدیه‌ها برای فروش
+        sell_confirmations = 0
+        if ha_bearish: sell_confirmations += 1
+        if prev_ha_bullish and ha_bearish: sell_confirmations += 1
+        if near_upper: sell_confirmations += 1
+        if momentum_down: sell_confirmations += 1
+        if obv_bearish: sell_confirmations += 1
+        if body > MIN_BODY: sell_confirmations += 1
+        if last_rsi > RSI_SELL_MIN: sell_confirmations += 1
+
+        # حد نصاب: ۳ تأییدیه برای صدور سیگنال
+        if buy_confirmations < 3 and sell_confirmations < 3:
             return
+        if buy_confirmations >= sell_confirmations:
+            direction = "BUY"
+            confirmations = buy_confirmations
+        else:
+            direction = "SELL"
+            confirmations = sell_confirmations
+
+        # تعیین قدرت سیگنال
+        if confirmations >= 5:
+            strength = "قوی"
+        elif confirmations >= 4:
+            strength = "متوسط"
+        else:
+            strength = "ضعیف"
+
         if last_signal_time is not None:
             elapsed = (now - last_signal_time).total_seconds()
             if elapsed < SIGNAL_COOLDOWN_SECONDS:
@@ -357,7 +376,7 @@ def analyze_and_send():
             tp1 = round(entry - TP1_PIPS * PIP_VALUE, 2)
             tp2 = round(entry - TP2_PIPS * PIP_VALUE, 2)
             tp3 = round(entry - TP3_PIPS * PIP_VALUE, 2)
-        send_signal_message(direction, entry, sl, tp1, tp2, tp3, last_bb, last_ha, last_rsi, now)
+        send_signal_message(direction, entry, sl, tp1, tp2, tp3, last_bb, last_ha, last_rsi, now, tf=TIMEFRAME, strength=strength)
         with signal_lock:
             active_signal = {
                 "direction": direction,
@@ -379,7 +398,7 @@ def analyze_and_send():
         analyze_lock.release()
 
 # ==========================================
-# ۶. تحلیل ۱ دقیقه‌ای (با فیلتر OBV)
+# ۶. سیگنال ۱ دقیقه‌ای (همیشه سیگنال با قدرت)
 # ==========================================
 def analyze_1m_and_send():
     try:
@@ -409,12 +428,38 @@ def analyze_1m_and_send():
         near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
         momentum_up = last_close > prev_close + MOMENTUM
         momentum_down = last_close < prev_close - MOMENTUM
-        buy_signal = ha_bullish and prev_ha_bearish and near_lower and momentum_up and obv_bullish
-        sell_signal = ha_bearish and prev_ha_bullish and near_upper and momentum_down and obv_bearish
-        direction = "BUY" if buy_signal else ("SELL" if sell_signal else None)
-        if direction is None:
-            bot.send_message(MY_CHAT_ID, "🔍 تایم‌فریم ۱ دقیقه: در حال حاضر سیگنالی وجود ندارد.")
-            return
+        body = abs(last_ha["HA_Close"] - last_ha["HA_Open"])
+
+        buy_confirmations = 0
+        sell_confirmations = 0
+        if ha_bullish: buy_confirmations += 1
+        if ha_bearish: sell_confirmations += 1
+        if prev_ha_bearish and ha_bullish: buy_confirmations += 1
+        if prev_ha_bullish and ha_bearish: sell_confirmations += 1
+        if near_lower: buy_confirmations += 1
+        if near_upper: sell_confirmations += 1
+        if momentum_up: buy_confirmations += 1
+        if momentum_down: sell_confirmations += 1
+        if obv_bullish: buy_confirmations += 1
+        if obv_bearish: sell_confirmations += 1
+        if body > MIN_BODY: buy_confirmations += 1; sell_confirmations += 1
+        if last_rsi < RSI_BUY_MAX: buy_confirmations += 1
+        if last_rsi > RSI_SELL_MIN: sell_confirmations += 1
+
+        if buy_confirmations >= sell_confirmations:
+            direction = "BUY"
+            confirmations = buy_confirmations
+        else:
+            direction = "SELL"
+            confirmations = sell_confirmations
+
+        if confirmations >= 5:
+            strength = "قوی"
+        elif confirmations >= 3:
+            strength = "متوسط"
+        else:
+            strength = "ضعیف"
+
         entry = round(last_close, 2)
         if direction == "BUY":
             sl = round(entry - SL_PIPS * PIP_VALUE, 2)
@@ -426,7 +471,7 @@ def analyze_1m_and_send():
             tp1 = round(entry - TP1_PIPS * PIP_VALUE, 2)
             tp2 = round(entry - TP2_PIPS * PIP_VALUE, 2)
             tp3 = round(entry - TP3_PIPS * PIP_VALUE, 2)
-        send_signal_message(direction, entry, sl, tp1, tp2, tp3, last_bb, last_ha, last_rsi, now, tf="1m")
+        send_signal_message(direction, entry, sl, tp1, tp2, tp3, last_bb, last_ha, last_rsi, now, tf="1m", strength=strength)
     except Exception as e:
         print(f"خطا در تحلیل ۱ دقیقه: {e}")
 
@@ -661,5 +706,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Channel + OBV/ATR + 30/30/60/90)... 🚀")
+    print("Gold Bot is running (24/7 + Channel + Soft 5m Signal + 1m Always Signal)... 🚀")
     run_server()
