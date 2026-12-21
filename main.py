@@ -70,13 +70,15 @@ def get_xauusd_ohlc(interval=TIMEFRAME, limit=200):
 
 def get_live_price():
     try:
-        url = "https://biquote.io/api/XAUUSD/price"
+        url = "https://biquote.io/api/XAUUSD"
         r = requests.get(url, timeout=5)
         if r.status_code == 200:
             data = r.json()
-            return float(data.get("price") or data.get("bid") or data.get("ask"))
-    except Exception:
-        pass
+            price = data.get("mid") or data.get("price") or data.get("bid") or data.get("ask")
+            if price is not None:
+                return float(price)
+    except Exception as e:
+        print(f"خطا در دریافت قیمت لحظه‌ای: {e}")
     return None
 
 def calculate_heikin_ashi(df):
@@ -393,7 +395,7 @@ def analyze_and_send():
         analyze_lock.release()
 
 # ==========================================
-# ۶. سیگنال ۱ دقیقه‌ای (همیشه سیگنال با قدرت)
+# ۶. سیگنال ۱ دقیقه‌ای
 # ==========================================
 def analyze_1m_and_send():
     try:
