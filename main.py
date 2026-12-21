@@ -800,4 +800,4 @@ if __name__ == "__main__":
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
     print("Gold Bot is running (24/7 + Channel + Multi-Monitor + Guaranteed Signal)... 🚀")
-    run_server()
+    run_server().
