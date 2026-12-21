@@ -26,6 +26,10 @@ CHECK_INTERVAL_MINUTES = 5
 SIGNAL_COOLDOWN_SECONDS = 600
 OPPOSITE_COOLDOWN_SECONDS = 1800
 
+# بازه سیگنال ۵ دقیقه (۹ صبح تا ۹ شب)
+SIGNAL_5M_START_HOUR = 9
+SIGNAL_5M_END_HOUR = 21
+
 MIN_BODY = 1.5
 BAND_PROXIMITY = 5.0
 MOMENTUM = 0.2
@@ -161,7 +165,8 @@ def record_signal_result(sig, result):
         "tp1": sig["tp1"],
         "tp2": sig["tp2"],
         "tp3": sig.get("tp3", 0),
-        "result": result
+        "result": result,
+        "source": sig.get("source", "5m")  # ذخیره منبع سیگنال (5m/1m/guaranteed)
     })
 
 def send_to_user_and_channel(text):
@@ -237,9 +242,11 @@ def live_monitor_loop():
             for key, sig in signals_copy.items():
                 direction = sig["direction"]
                 sl, tp1, tp2, tp3 = sig["sl"], sig["tp1"], sig["tp2"], sig.get("tp3", 0)
+                # اگر سیگنال به TP1 یا TP2 رسیده باشه، دیگه SL رو چک نکن
+                already_profitable = sig.get("tp1_sent", False) or sig.get("tp2_sent", False)
                 hit = None
                 if direction == "BUY":
-                    if price <= sl:
+                    if price <= sl and not already_profitable:
                         hit = "SL"
                     elif tp3 and price >= tp3:
                         hit = "TP3"
@@ -248,7 +255,7 @@ def live_monitor_loop():
                     elif price >= tp1 and not sig.get("tp1_sent", False):
                         hit = "TP1"
                 else:
-                    if price >= sl:
+                    if price >= sl and not already_profitable:
                         hit = "SL"
                     elif tp3 and price <= tp3:
                         hit = "TP3"
@@ -279,7 +286,7 @@ def live_monitor_loop():
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۵. تحلیل ۵ دقیقه‌ای (ملایم)
+# ۵. تحلیل ۵ دقیقه‌ای (۹ صبح تا ۹ شب)
 # ==========================================
 def analyze_and_send():
     global last_signal_direction, last_signal_time
@@ -287,6 +294,10 @@ def analyze_and_send():
         return
     try:
         now = pd.Timestamp.now(tz="Asia/Tehran")
+        # بازه ۹ صبح تا ۹ شب
+        if not (SIGNAL_5M_START_HOUR <= now.hour < SIGNAL_5M_END_HOUR):
+            print(f"خارج از بازه سیگنال ۵ دقیقه ({now.strftime('%H:%M')})")
+            return
         df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
         if df is None or len(df) < 50:
             return
@@ -385,7 +396,8 @@ def analyze_and_send():
                 "tp3": tp3,
                 "tp1_sent": False,
                 "tp2_sent": False,
-                "open_time": now
+                "open_time": now,
+                "source": "5m"
             }
         last_signal_direction = direction
         last_signal_time = now
@@ -479,7 +491,8 @@ def analyze_1m_and_send():
                 "tp3": tp3,
                 "tp1_sent": False,
                 "tp2_sent": False,
-                "open_time": now
+                "open_time": now,
+                "source": "1m"
             }
     except Exception as e:
         print(f"خطا در تحلیل ۱ دقیقه: {e}")
@@ -578,7 +591,8 @@ def analyze_guaranteed_and_send(message):
                 "tp3": 0,
                 "tp1_sent": False,
                 "tp2_sent": False,
-                "open_time": now
+                "open_time": now,
+                "source": "guaranteed"
             }
     except Exception as e:
         print(f"خطا در سیگنال تضمینی: {e}")
@@ -588,7 +602,7 @@ def analyze_guaranteed_and_send(message):
             pass
 
 # ==========================================
-# ۸. تحلیل بازار
+# ۸. تحلیل بازار (جامع و حرفه‌ای)
 # ==========================================
 def send_market_analysis(message):
     try:
@@ -596,6 +610,7 @@ def send_market_analysis(message):
         if df is None or len(df) < 50:
             bot.reply_to(message, "داده کافی برای تحلیل وجود ندارد.")
             return
+        # محاسبه اندیکاتورهای لازم
         ha = calculate_heikin_ashi(df)
         bb = calculate_bollinger(df)
         rsi = calculate_rsi(df)
@@ -606,35 +621,64 @@ def send_market_analysis(message):
         last_ha = ha.iloc[-1]
         last_close = float(df["close"].iloc[-1])
         last_atr = float(atr.iloc[-1])
-        bandwidth_pct = ((last_bb["BB_Upper"] - last_bb["BB_Lower"]) / last_bb["BB_Mid"]) * 100
-        obv_change = obv.iloc[-1] - obv.iloc[-10]
-        obv_status = "صعودی" if obv_change > 0 else ("نزولی" if obv_change < 0 else "خنثی")
-        df_24h = df.iloc[-288:] if len(df) >= 288 else df
-        change_24h = ((df_24h["close"].iloc[-1] - df_24h["close"].iloc[0]) / df_24h["close"].iloc[0]) * 100
-        df_2d = df.iloc[-576:] if len(df) >= 576 else df
-        return_2d = ((df_2d["close"].iloc[-1] - df_2d["close"].iloc[0]) / df_2d["close"].iloc[0]) * 100
-        ha_trend = "صعودی" if last_ha["HA_Close"] > last_ha["HA_Open"] else "نزولی"
-        bb_state = "فشرده (احتمال حرکت قوی)" if bandwidth_pct < 1 else ("باز (نوسان بالا)" if bandwidth_pct > 3 else "متوسط")
-        if last_rsi > 70 and ha_trend == "صعودی":
-            summary = "قیمت در ناحیه اشباع خرید و روند صعودی است؛ احتمال اصلاح یا توقف وجود دارد."
-        elif last_rsi < 30 and ha_trend == "نزولی":
-            summary = "قیمت در ناحیه اشباع فروش و روند نزولی است؛ احتمال برگشت یا توقف وجود دارد."
-        elif bandwidth_pct < 1:
-            summary = "باندهای بولینگر فشرده‌اند و احتمال حرکت قوی وجود دارد؛ منتظر شکست معتبر بمانید."
+
+        # تشخیص روند فعلی
+        # بر اساس شیب میانگین متحرک و وضعیت HA
+        sma20 = df["close"].rolling(20).mean()
+        slope = sma20.iloc[-1] - sma20.iloc[-5]
+        ha_bull = last_ha["HA_Close"] > last_ha["HA_Open"]
+        if abs(slope) < last_atr * 0.3:
+            trend = "رنج / بدون روند مشخص"
+        elif slope > 0 and ha_bull:
+            trend = "صعودی"
+        elif slope < 0 and not ha_bull:
+            trend = "نزولی"
         else:
-            summary = "بازار در حالت نرمال است؛ روند فعلی و تأییدیه‌های حجمی را دنبال کنید."
+            trend = "رنج / در حال تصمیم‌گیری"
+
+        # پیش‌بینی ۳ تا ۶ ساعت آینده بر اساس امتیازدهی
+        # از ترکیب RSI، OBV، مومنتوم و Bollinger
+        score = 0
+        if last_rsi > 60: score += 2
+        elif last_rsi < 40: score -= 2
+        obv_change = obv.iloc[-1] - obv.iloc[-10]
+        if obv_change > 0: score += 1
+        elif obv_change < 0: score -= 1
+        if last_close > sma20.iloc[-1]: score += 1
+        else: score -= 1
+        # نوسان
+        if score >= 3:
+            prediction = "احتمال بالای حرکت صعودی در ۳ تا ۶ ساعت آینده"
+        elif score <= -3:
+            prediction = "احتمال بالای حرکت نزولی در ۳ تا ۶ ساعت آینده"
+        else:
+            prediction = "احتمال حرکت دوطرفه یا رنج در ۳ تا ۶ ساعت آینده"
+
+        # سطوح حمایت و مقاومت (سقف/کف‌های اخیر)
+        recent = df.iloc[-50:]
+        support = float(recent["low"].min())
+        resistance = float(recent["high"].max())
+
+        # وضعیت برگشت یا شکست
+        if trend.startswith("رنج"):
+            break_direction = "احتمال شکست از بالا (با توجه به نزدیکی به مقاومت)" if last_close > (support + resistance) / 2 else "احتمال شکست از پایین (با توجه به نزدیکی به حمایت)"
+            reversal = break_direction
+        else:
+            if trend == "صعودی" and last_rsi > 70:
+                reversal = "احتمال برگشت نزولی از مقاومت فعلی"
+            elif trend == "نزولی" and last_rsi < 30:
+                reversal = "احتمال برگشت صعودی از حمایت فعلی"
+            else:
+                reversal = "ادامه روند فعلی محتمل‌تر است"
+
         text = (
-            f"📈 سیگنال‌های تکنیکال\n"
-            f"شاخص RSI: {last_rsi:.1f} — بر مبنای کندل بسته، حرکت {ha_trend} به مقاومت نزدیک است و ادامه آن به تأیید نیاز دارد.\n\n"
-            f"حجم تعادلی OBV — حجم گزارش‌شده هنوز روند قیمت را کامل تأیید نمی‌کند ({obv_status}).\n\n"
-            f"پهنای درصدی باند بولینگر: {bandwidth_pct:.2f}% — باندهای بولینگر {bb_state}.\n\n"
-            f"📊 خلاصه بازار\n"
-            f"• تغییر ۲۴ ساعت: {change_24h:+.2f}%\n"
-            f"• بازده حدود ۲ روز اخیر: {return_2d:+.2f}%\n"
-            f"• دامنه نوسان معمول ATR14: {last_atr:.2f} USD\n"
-            f"• حجم گزارش‌شده: ثابت\n\n"
-            f"🧠 جمع‌بندی\n"
-            f"{summary}\n\n"
+            f"📊 تحلیل جامع بازار طلا\n\n"
+            f"💰 قیمت فعلی: {last_close:.2f}\n"
+            f"📈 روند فعلی: {trend}\n"
+            f"🔮 پیش‌بینی ۳-۶ ساعت آینده: {prediction}\n"
+            f"🛡 حمایت مهم: {support:.2f}\n"
+            f"⚔️ مقاومت مهم: {resistance:.2f}\n"
+            f"🔄 احتمال برگشت یا شکست: {reversal}\n\n"
             f"🕐 زمان: {pd.Timestamp.now(tz='Asia/Tehran').strftime('%Y-%m-%d %H:%M')}"
         )
         bot.reply_to(message, text)
@@ -642,23 +686,38 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۹. گزارشات سیگنال
+# ۹. گزارشات سیگنال (فقط ۵ دقیقه‌ای‌ها)
 # ==========================================
 def build_signal_report(period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
+    # تعیین بازه و شرط زمانی
     if period == "daily":
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         label = "روزانه"
+        # فقط از ساعت ۹ شب به بعد
+        if now.hour < 21:
+            return "⏳ هنوز زمان گزارش روزانه نرسیده (بعد از ساعت ۹ شب امتحان کن)."
     elif period == "weekly":
-        start = now - timedelta(days=7)
+        # بازه از دوشنبه تا ۹ شب جمعه
+        # محاسبه دوشنبه هفته جاری
+        days_since_monday = now.weekday()  # 0=Monday, 6=Sunday
+        monday = now - timedelta(days=days_since_monday)
+        monday = monday.replace(hour=0, minute=0, second=0, microsecond=0)
+        start = monday
         label = "هفتگی"
-    elif period == "monthly":
-        start = now - timedelta(days=30)
-        label = "ماهانه"
+        # شرط: فقط بعد از ۹ شب جمعه
+        # جمعه = weekday 4
+        if not (now.weekday() == 4 and now.hour >= 21) and now.weekday() < 4:
+            return "⏳ هنوز زمان گزارش هفتگی نرسیده (بعد از ۹ شب جمعه امتحان کن)."
+        # اگه روز شنبه یا یکشنبه باشه، هفته گذشته کامل شده
+        if now.weekday() in (5, 6):
+            # هفته قبل: دوشنبه تا جمعه گذشته
+            start = monday - timedelta(days=7)
     else:
         return "بازه نامعتبر."
 
-    filtered = [s for s in signal_history if s["time"] >= start]
+    # فیلتر: فقط سیگنال‌های ۵ دقیقه‌ای
+    filtered = [s for s in signal_history if s["time"] >= start and s.get("source") == "5m"]
     if not filtered:
         return f"📊 گزارش {label}: هیچ سیگنالی در این بازه ثبت نشده است."
 
@@ -672,7 +731,7 @@ def build_signal_report(period):
     sell_count = sum(1 for s in filtered if s["direction"] == "SELL")
 
     text = (
-        f"📊 **گزارش {label} سیگنال‌ها**\n\n"
+        f"📊 **گزارش {label} سیگنال‌ها (۵ دقیقه‌ای)**\n\n"
         f"• تعداد کل سیگنال‌ها: {total}\n"
         f"• خرید (BUY): {buy_count} | فروش (SELL): {sell_count}\n"
         f"• TP3: {tp3_count} ✅\n"
@@ -711,11 +770,10 @@ def handle_analysis(message):
 
 @bot.message_handler(func=lambda msg: msg.text == "📈 گزارشات سیگنال‌ها")
 def handle_reports_menu(message):
-    keyboard = telebot.types.InlineKeyboardMarkup(row_width=3)
+    keyboard = telebot.types.InlineKeyboardMarkup(row_width=2)
     btn_daily = telebot.types.InlineKeyboardButton("📅 گزارش روزانه", callback_data="rep_daily")
     btn_weekly = telebot.types.InlineKeyboardButton("🗓 گزارش هفتگی", callback_data="rep_weekly")
-    btn_monthly = telebot.types.InlineKeyboardButton("📆 گزارش ماهانه", callback_data="rep_monthly")
-    keyboard.add(btn_daily, btn_weekly, btn_monthly)
+    keyboard.add(btn_daily, btn_weekly)
     bot.reply_to(message, "نوع گزارش را انتخاب کن:", reply_markup=keyboard)
 
 @bot.message_handler(func=lambda msg: msg.text == "⚡ سیگنال ۱ دقیقه")
@@ -733,8 +791,6 @@ def handle_report_callback(call):
             text = build_signal_report("daily")
         elif call.data == "rep_weekly":
             text = build_signal_report("weekly")
-        elif call.data == "rep_monthly":
-            text = build_signal_report("monthly")
         else:
             text = "بازه نامعتبر."
         bot.answer_callback_query(call.id)
@@ -799,5 +855,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Channel + Multi-Monitor + Guaranteed Signal)... 🚀")
+    print("Gold Bot is running (24/7 + Channel + Multi-Monitor + Guaranteed Signal + Smart Analysis)... 🚀")
     run_server()
