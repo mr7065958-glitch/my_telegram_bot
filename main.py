@@ -10,6 +10,8 @@ import telebot.types
 import schedule
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timedelta
+import psycopg2
+from psycopg2.extras import RealDictCursor
 
 # ==========================================
 # ۱. تنظیمات
@@ -20,6 +22,7 @@ bot = telebot.TeleBot(TOKEN)
 MY_CHAT_ID = os.getenv("MY_CHAT_ID", "7232581146")
 CHANNEL_ID = os.getenv("CHANNEL_ID", "-1005638078036")
 PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onrender.com")
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 TIMEFRAME = "5m"
 CHECK_INTERVAL_MINUTES = 5
@@ -52,11 +55,83 @@ GUARANTEED_TP2_PIPS = 100
 
 MONITOR_INTERVAL_SECONDS = 5
 
-signal_history = []
-active_signals = {}
+# ==========================================
+# ۲. اتصال به دیتابیس Supabase
+# ==========================================
+def get_db_connection():
+    return psycopg2.connect(DATABASE_URL, sslmode="require")
+
+def init_db():
+    """ساخت جدول تاریخچه سیگنال‌ها در صورت وجود نداشتن"""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS signal_history (
+                id SERIAL PRIMARY KEY,
+                time TIMESTAMPTZ,
+                direction TEXT,
+                entry REAL,
+                sl REAL,
+                tp1 REAL,
+                tp2 REAL,
+                tp3 REAL,
+                result TEXT,
+                source TEXT
+            );
+        """)
+        conn.commit()
+        cur.close()
+        conn.close()
+        print("جدول signal_history آماده است.")
+    except Exception as e:
+        print(f"خطا در ساخت جدول: {e}")
+
+def save_signal_result_to_db(sig, result):
+    """ذخیره نتیجه سیگنال در دیتابیس"""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO signal_history (time, direction, entry, sl, tp1, tp2, tp3, result, source)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s);
+        """, (
+            sig.get("open_time", pd.Timestamp.now(tz="Asia/Tehran")),
+            sig["direction"],
+            sig["entry"],
+            sig["sl"],
+            sig["tp1"],
+            sig["tp2"],
+            sig.get("tp3", 0),
+            result,
+            sig.get("source", "5m")
+        ))
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print(f"خطا در ذخیره سیگنال در دیتابیس: {e}")
+
+def fetch_signal_history_from_db(start_time):
+    """دریافت سیگنال‌های ۵ دقیقه‌ای از دیتابیس از زمان مشخص"""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT * FROM signal_history
+            WHERE time >= %s AND source = '5m'
+            ORDER BY time ASC;
+        """, (start_time,))
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+        return rows
+    except Exception as e:
+        print(f"خطا در خواندن تاریخچه از دیتابیس: {e}")
+        return []
 
 # ==========================================
-# ۲. دریافت داده و اندیکاتورها
+# ۳. دریافت داده و اندیکاتورها
 # ==========================================
 def get_xauusd_ohlc(interval=TIMEFRAME, limit=200):
     url = "https://biquote.io/api/XAUUSD/ohlc"
@@ -131,12 +206,13 @@ def calculate_atr(df, period=14):
     return tr.rolling(window=period).mean()
 
 # ==========================================
-# ۳. وضعیت‌ها و پیام‌ها
+# ۴. وضعیت‌ها و پیام‌ها
 # ==========================================
 last_signal_direction = None
 last_signal_time = None
 analyze_lock = threading.Lock()
 signal_lock = threading.Lock()
+active_signals = {}
 
 SL_MESSAGES = [
     "ضرر بخشی از بازاره، مهم مدیریت سرمایه‌ست. نفس عمیق بکش، دفعه بعد بهتره 💪",
@@ -155,19 +231,6 @@ TP3_MESSAGES = [
     "🔥🚀 آفرین! TP3 رو هم زدی! 🎯💵 این سود نتیجه‌ی صبر و دیسیپلینه. حالا یه قدم برقص و انرژی بگیر 🕺💃",
 ]
 
-def record_signal_result(sig, result):
-    signal_history.append({
-        "time": sig.get("open_time", pd.Timestamp.now(tz="Asia/Tehran")),
-        "direction": sig["direction"],
-        "entry": sig["entry"],
-        "sl": sig["sl"],
-        "tp1": sig["tp1"],
-        "tp2": sig["tp2"],
-        "tp3": sig.get("tp3", 0),
-        "result": result,
-        "source": sig.get("source", "5m")
-    })
-
 def send_to_user_and_channel(text):
     try:
         bot.send_message(MY_CHAT_ID, text)
@@ -182,7 +245,7 @@ def send_to_user_and_channel(text):
 def send_sl_message(sig):
     text = f"❌ حد ضرر فعال شد\n\n" + random.choice(SL_MESSAGES)
     send_to_user_and_channel(text)
-    record_signal_result(sig, "SL")
+    save_signal_result_to_db(sig, "SL")
 
 def send_tp1_message(sig):
     text = (
@@ -191,7 +254,7 @@ def send_tp1_message(sig):
         "ادامه مسیر تا TP2 هم جذابه 😉"
     )
     send_to_user_and_channel(text)
-    record_signal_result(sig, "TP1")
+    save_signal_result_to_db(sig, "TP1")
 
 def send_tp2_message(sig):
     text = (
@@ -199,12 +262,12 @@ def send_tp2_message(sig):
         "عالی بود! حالا حتماً **بخشی از سودت رو ببند** و **حد ضرر باقی‌مونده رو بیار روی نقطه ورود (ریسک‌فری کامل)** تا خیالت راحت بشه."
     )
     send_to_user_and_channel(text)
-    record_signal_result(sig, "TP2")
+    save_signal_result_to_db(sig, "TP2")
 
 def send_tp3_message(sig):
     text = f"🏁 حد سود سوم فعال شد!\n\n" + random.choice(TP3_MESSAGES)
     send_to_user_and_channel(text)
-    record_signal_result(sig, "TP3")
+    save_signal_result_to_db(sig, "TP3")
 
 def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, strength="متوسط"):
     direction_fa = "خرید (Buy)" if direction == "BUY" else "فروش (Sell)"
@@ -224,7 +287,7 @@ def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, 
     send_to_user_and_channel(text)
 
 # ==========================================
-# ۴. مانیتور زنده TP/SL
+# ۵. مانیتور زنده TP/SL
 # ==========================================
 def live_monitor_loop():
     while True:
@@ -284,7 +347,7 @@ def live_monitor_loop():
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۵. تحلیل ۵ دقیقه‌ای (۹ صبح تا ۹ شب)
+# ۶. تحلیل ۵ دقیقه‌ای
 # ==========================================
 def analyze_and_send():
     global last_signal_direction, last_signal_time
@@ -404,7 +467,7 @@ def analyze_and_send():
         analyze_lock.release()
 
 # ==========================================
-# ۶. سیگنال ۱ دقیقه‌ای
+# ۷. سیگنال ۱ دقیقه‌ای
 # ==========================================
 def analyze_1m_and_send():
     try:
@@ -495,7 +558,7 @@ def analyze_1m_and_send():
         print(f"خطا در تحلیل ۱ دقیقه: {e}")
 
 # ==========================================
-# ۷. سیگنال تضمینی
+# ۸. سیگنال تضمینی
 # ==========================================
 def analyze_guaranteed_and_send(message):
     try:
@@ -599,7 +662,7 @@ def analyze_guaranteed_and_send(message):
             pass
 
 # ==========================================
-# ۸. تحلیل بازار (جامع)
+# ۹. تحلیل بازار
 # ==========================================
 def send_market_analysis(message):
     try:
@@ -675,20 +738,16 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۹. گزارشات سیگنال (فقط ۵ دقیقه‌ای‌ها)
+# ۱۰. گزارشات سیگنال
 # ==========================================
 def build_signal_report(period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
     if period == "daily":
-        # بازه: از ۹ شب همون روز تا ۹ صبح روز بعد
-        # اگه الان بین ۹ شب تا ۹ صبح هستیم، گزارش «امروز» رو بده
-        # تعیین شروع بازه: اگر ساعت >= 21، شروع = امروز 9 شب؛ اگر ساعت < 9، شروع = دیروز 9 شب
         if now.hour >= 21:
             start = now.replace(hour=21, minute=0, second=0, microsecond=0)
         elif now.hour < 9:
             start = (now - timedelta(days=1)).replace(hour=21, minute=0, second=0, microsecond=0)
         else:
-            # بین ۹ صبح تا ۹ شب: گزارش امروز هنوز آماده نیست
             return "⏳ هنوز زمان گزارش روزانه نرسیده (بعد از ساعت ۹ شب امتحان کن)."
         label = "روزانه"
     elif period == "weekly":
@@ -704,8 +763,7 @@ def build_signal_report(period):
     else:
         return "بازه نامعتبر."
 
-    # فیلتر: فقط سیگنال‌های ۵ دقیقه‌ای
-    filtered = [s for s in signal_history if s["time"] >= start and s.get("source") == "5m"]
+    filtered = fetch_signal_history_from_db(start)
     if not filtered:
         return f"📊 گزارش {label}: هیچ سیگنالی در این بازه ثبت نشده است."
 
@@ -715,7 +773,6 @@ def build_signal_report(period):
     tp2_count = sum(1 for s in filtered if s["result"] == "TP2")
     tp3_count = sum(1 for s in filtered if s["result"] == "TP3")
 
-    # فرمت جدید خروجی
     text = (
         f"📊 گزارش {label} سیگنال‌ها\n\n"
         f"✅️ TARGET : {tp1_count + tp2_count + tp3_count}\n"
@@ -727,7 +784,7 @@ def build_signal_report(period):
     return text
 
 # ==========================================
-# ۱۰. منوی اصلی
+# ۱۱. منوی اصلی
 # ==========================================
 def main_reply_keyboard():
     keyboard = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
@@ -786,7 +843,7 @@ def handle_report_callback(call):
             pass
 
 # ==========================================
-# ۱۱. زمان‌بند و وب‌سرور
+# ۱۲. زمان‌بند و وب‌سرور
 # ==========================================
 def run_scheduler():
     schedule.every(CHECK_INTERVAL_MINUTES).minutes.do(analyze_and_send)
@@ -826,9 +883,11 @@ def run_server():
     server.serve_forever()
 
 # ==========================================
-# ۱۲. اجرا
+# ۱۳. اجرا
 # ==========================================
 if __name__ == "__main__":
+    init_db()
+
     try:
         bot.remove_webhook()
         bot.set_webhook(url=f"{PUBLIC_URL}/webhook", allowed_updates=["message", "callback_query"])
@@ -838,5 +897,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Channel + Multi-Monitor + Guaranteed Signal + Smart Analysis)... 🚀")
+    print("Gold Bot is running (Supabase Persistent History + 24/7 + Channel)... 🚀")
     run_server()
