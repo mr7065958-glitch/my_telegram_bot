@@ -35,7 +35,7 @@ RSI_BUY_MAX = 70
 RSI_SELL_MIN = 30
 
 OBV_LOOKBACK = 10
-MIN_ATR = 0.8  # ملایم‌تر شده (قبلاً 1.2 بود)
+MIN_ATR = 0.8
 
 PIP_VALUE = 0.1
 SL_PIPS = 30
@@ -43,9 +43,15 @@ TP1_PIPS = 30
 TP2_PIPS = 60
 TP3_PIPS = 90
 
+# سطوح سیگنال تضمینی
+GUARANTEED_SL_PIPS = 50
+GUARANTEED_TP1_PIPS = 50
+GUARANTEED_TP2_PIPS = 100
+
 MONITOR_INTERVAL_SECONDS = 5
 
 signal_history = []
+active_signals = {}  # {"5m": {...}, "1m": {...}, "guaranteed": {...}}
 
 # ==========================================
 # ۲. دریافت داده و اندیکاتورها
@@ -123,7 +129,6 @@ def calculate_atr(df, period=14):
 # ==========================================
 # ۳. وضعیت‌ها و پیام‌ها
 # ==========================================
-active_signal = None
 last_signal_direction = None
 last_signal_time = None
 analyze_lock = threading.Lock()
@@ -154,7 +159,7 @@ def record_signal_result(sig, result):
         "sl": sig["sl"],
         "tp1": sig["tp1"],
         "tp2": sig["tp2"],
-        "tp3": sig["tp3"],
+        "tp3": sig.get("tp3", 0),
         "result": result
     })
 
@@ -170,13 +175,13 @@ def send_to_user_and_channel(text):
             print(f"خطا ارسال به کانال: {e}")
 
 def send_sl_message(sig):
-    text = f"❌ حد ضرر فعال شد (SL: {sig['sl']})\n\n" + random.choice(SL_MESSAGES)
+    text = f"❌ حد ضرر فعال شد\n\n" + random.choice(SL_MESSAGES)
     send_to_user_and_channel(text)
     record_signal_result(sig, "SL")
 
 def send_tp1_message(sig):
     text = (
-        f"🎯 رفیق قیمت به TP1 برخورد کرده (TP1: {sig['tp1']})!\n\n"
+        f"🎯 رفیق قیمت به TP1 برخورد کرده!\n\n"
         "پله اول زده شد؛ بخشی از سودت رو ببند و پوزیشن رو سبک کن. "
         "ادامه مسیر تا TP2 هم جذابه 😉"
     )
@@ -185,101 +190,97 @@ def send_tp1_message(sig):
 
 def send_tp2_message(sig):
     text = (
-        f"🔒 رفیق قیمت به TP2 رسید (TP2: {sig['tp2']})!\n\n"
+        f"🔒 رفیق قیمت به TP2 رسید!\n\n"
         "عالی بود! حالا حتماً **بخشی از سودت رو ببند** و **حد ضرر باقی‌مونده رو بیار روی نقطه ورود (ریسک‌فری کامل)** تا خیالت راحت بشه."
     )
     send_to_user_and_channel(text)
     record_signal_result(sig, "TP2")
 
 def send_tp3_message(sig):
-    text = f"🏁 حد سود سوم فعال شد (TP3: {sig['tp3']})\n\n" + random.choice(TP3_MESSAGES)
+    text = f"🏁 حد سود سوم فعال شد!\n\n" + random.choice(TP3_MESSAGES)
     send_to_user_and_channel(text)
     record_signal_result(sig, "TP3")
 
-def send_signal_message(direction, entry, sl, tp1, tp2, tp3, last_bb, last_ha, last_rsi, now, tf=TIMEFRAME, strength="متوسط"):
+def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, strength=None):
     direction_fa = "خرید (Buy)" if direction == "BUY" else "فروش (Sell)"
     emoji = "🟢" if direction == "BUY" else "🔴"
-    ha_status = "صعودی" if direction == "BUY" else "نزولی"
-    strength_emoji = {"ضعیف": "🟡", "متوسط": "🟠", "قوی": "🔵"}.get(strength, "🟠")
     text = (
         f"{emoji} سیگنال {direction_fa}\n\n"
         f"نماد: XAUUSD (طلا)\n"
         f"تایم‌فریم: {tf}\n"
-        f"قدرت سیگنال: {strength_emoji} {strength}\n"
-        f"قیمت ورود: {entry:.2f}\n"
-        f"حد ضرر (SL): {sl:.2f} ({SL_PIPS} پیپ)\n"
-        f"حد سود ۱ (TP1): {tp1:.2f} ({TP1_PIPS} پیپ)\n"
-        f"حد سود ۲ (TP2): {tp2:.2f} ({TP2_PIPS} پیپ)\n"
-        f"حد سود ۳ (TP3): {tp3:.2f} ({TP3_PIPS} پیپ)\n"
-        f"HA: {ha_status}\n"
-        f"RSI: {last_rsi:.1f}\n"
-        f"BB Upper: {last_bb['BB_Upper']:.2f}\n"
-        f"BB Lower: {last_bb['BB_Lower']:.2f}\n"
+        f"⚪ قیمت ورود: {entry:.2f}\n\n"
+        f"🔴 SL: {sl:.2f}\n\n"
+        f"🟢 TP1: {tp1:.2f}\n\n"
+        f"🟢 TP2: {tp2:.2f}\n\n"
+        f"🟢 TP3: {tp3:.2f}\n\n"
         f"زمان: {now.strftime('%Y-%m-%d %H:%M')} (ایران)"
     )
     send_to_user_and_channel(text)
 
 # ==========================================
-# ۴. مانیتور زنده TP/SL
+# ۴. مانیتور زنده TP/SL (برای همه سیگنال‌ها)
 # ==========================================
 def live_monitor_loop():
     while True:
         try:
             with signal_lock:
-                sig = active_signal
-            if sig is None:
+                signals_copy = dict(active_signals)
+            if not signals_copy:
                 time.sleep(MONITOR_INTERVAL_SECONDS)
                 continue
             price = get_live_price()
             if price is None:
                 time.sleep(MONITOR_INTERVAL_SECONDS)
                 continue
-            direction = sig["direction"]
-            sl, tp1, tp2, tp3 = sig["sl"], sig["tp1"], sig["tp2"], sig["tp3"]
-            hit = None
-            if direction == "BUY":
-                if price <= sl:
-                    hit = "SL"
-                elif price >= tp3:
-                    hit = "TP3"
-                elif price >= tp2 and not sig["tp2_sent"]:
-                    hit = "TP2"
-                elif price >= tp1 and not sig["tp1_sent"]:
-                    hit = "TP1"
-            else:
-                if price >= sl:
-                    hit = "SL"
-                elif price <= tp3:
-                    hit = "TP3"
-                elif price <= tp2 and not sig["tp2_sent"]:
-                    hit = "TP2"
-                elif price <= tp1 and not sig["tp1_sent"]:
-                    hit = "TP1"
-            if hit == "SL":
-                send_sl_message(sig)
-                with signal_lock:
-                    active_signal = None
-            elif hit == "TP3":
-                send_tp3_message(sig)
-                with signal_lock:
-                    active_signal = None
-            elif hit == "TP2":
-                send_tp2_message(sig)
-                with signal_lock:
-                    sig["tp2_sent"] = True
-            elif hit == "TP1":
-                send_tp1_message(sig)
-                with signal_lock:
-                    sig["tp1_sent"] = True
+            for key, sig in signals_copy.items():
+                direction = sig["direction"]
+                sl, tp1, tp2, tp3 = sig["sl"], sig["tp1"], sig["tp2"], sig.get("tp3", 0)
+                hit = None
+                if direction == "BUY":
+                    if price <= sl:
+                        hit = "SL"
+                    elif tp3 and price >= tp3:
+                        hit = "TP3"
+                    elif price >= tp2 and not sig.get("tp2_sent", False):
+                        hit = "TP2"
+                    elif price >= tp1 and not sig.get("tp1_sent", False):
+                        hit = "TP1"
+                else:
+                    if price >= sl:
+                        hit = "SL"
+                    elif tp3 and price <= tp3:
+                        hit = "TP3"
+                    elif price <= tp2 and not sig.get("tp2_sent", False):
+                        hit = "TP2"
+                    elif price <= tp1 and not sig.get("tp1_sent", False):
+                        hit = "TP1"
+                if hit == "SL":
+                    send_sl_message(sig)
+                    with signal_lock:
+                        active_signals.pop(key, None)
+                elif hit == "TP3":
+                    send_tp3_message(sig)
+                    with signal_lock:
+                        active_signals.pop(key, None)
+                elif hit == "TP2":
+                    send_tp2_message(sig)
+                    with signal_lock:
+                        if key in active_signals:
+                            active_signals[key]["tp2_sent"] = True
+                elif hit == "TP1":
+                    send_tp1_message(sig)
+                    with signal_lock:
+                        if key in active_signals:
+                            active_signals[key]["tp1_sent"] = True
         except Exception as e:
             print(f"خطا مانیتور زنده: {e}")
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۵. تحلیل ۲۴ ساعته (تایم‌فریم ۵ دقیقه - ملایم با امتیازدهی)
+# ۵. تحلیل ۵ دقیقه‌ای (ملایم)
 # ==========================================
 def analyze_and_send():
-    global active_signal, last_signal_direction, last_signal_time
+    global last_signal_direction, last_signal_time
     if not analyze_lock.acquire(blocking=False):
         return
     try:
@@ -298,11 +299,10 @@ def analyze_and_send():
         if pd.isna(last_bb["BB_Lower"]) or pd.isna(last_bb["BB_Upper"]) or np.isnan(last_rsi):
             return
         with signal_lock:
-            if active_signal is not None:
+            if "5m" in active_signals:
                 return
-        # فیلتر ATR ملایم‌تر (فقط ATR خیلی پایین رد می‌شه)
         if last_atr < MIN_ATR:
-            print(f"ATR پایین ({last_atr:.2f}) - سیگنال صادر نمی‌شود.")
+            print(f"ATR پایین ({last_atr:.2f}) - سیگنال ۵ دقیقه صادر نمی‌شود.")
             return
         last_ha = ha.iloc[-1]
         prev_ha = ha.iloc[-2]
@@ -321,7 +321,6 @@ def analyze_and_send():
         momentum_down = last_close < prev_close - MOMENTUM
         body = abs(last_ha["HA_Close"] - last_ha["HA_Open"])
 
-        # امتیازدهی تأییدیه‌ها برای خرید
         buy_confirmations = 0
         if ha_bullish: buy_confirmations += 1
         if prev_ha_bearish and ha_bullish: buy_confirmations += 1
@@ -331,7 +330,6 @@ def analyze_and_send():
         if body > MIN_BODY: buy_confirmations += 1
         if last_rsi < RSI_BUY_MAX: buy_confirmations += 1
 
-        # امتیازدهی تأییدیه‌ها برای فروش
         sell_confirmations = 0
         if ha_bearish: sell_confirmations += 1
         if prev_ha_bullish and ha_bearish: sell_confirmations += 1
@@ -341,7 +339,6 @@ def analyze_and_send():
         if body > MIN_BODY: sell_confirmations += 1
         if last_rsi > RSI_SELL_MIN: sell_confirmations += 1
 
-        # حد نصاب: ۳ تأییدیه برای صدور سیگنال
         if buy_confirmations < 3 and sell_confirmations < 3:
             return
         if buy_confirmations >= sell_confirmations:
@@ -351,7 +348,6 @@ def analyze_and_send():
             direction = "SELL"
             confirmations = sell_confirmations
 
-        # تعیین قدرت سیگنال
         if confirmations >= 5:
             strength = "قوی"
         elif confirmations >= 4:
@@ -376,16 +372,15 @@ def analyze_and_send():
             tp1 = round(entry - TP1_PIPS * PIP_VALUE, 2)
             tp2 = round(entry - TP2_PIPS * PIP_VALUE, 2)
             tp3 = round(entry - TP3_PIPS * PIP_VALUE, 2)
-        send_signal_message(direction, entry, sl, tp1, tp2, tp3, last_bb, last_ha, last_rsi, now, tf=TIMEFRAME, strength=strength)
+        send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, strength=strength)
         with signal_lock:
-            active_signal = {
+            active_signals["5m"] = {
                 "direction": direction,
                 "entry": entry,
                 "sl": sl,
                 "tp1": tp1,
                 "tp2": tp2,
                 "tp3": tp3,
-                "signal_candle_time": df.index[-1],
                 "tp1_sent": False,
                 "tp2_sent": False,
                 "open_time": now
@@ -393,7 +388,7 @@ def analyze_and_send():
         last_signal_direction = direction
         last_signal_time = now
     except Exception as e:
-        print(f"خطا در تحلیل: {e}")
+        print(f"خطا در تحلیل ۵ دقیقه: {e}")
     finally:
         analyze_lock.release()
 
@@ -471,12 +466,129 @@ def analyze_1m_and_send():
             tp1 = round(entry - TP1_PIPS * PIP_VALUE, 2)
             tp2 = round(entry - TP2_PIPS * PIP_VALUE, 2)
             tp3 = round(entry - TP3_PIPS * PIP_VALUE, 2)
-        send_signal_message(direction, entry, sl, tp1, tp2, tp3, last_bb, last_ha, last_rsi, now, tf="1m", strength=strength)
+        send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf="1m", strength=strength)
+        with signal_lock:
+            active_signals["1m"] = {
+                "direction": direction,
+                "entry": entry,
+                "sl": sl,
+                "tp1": tp1,
+                "tp2": tp2,
+                "tp3": tp3,
+                "tp1_sent": False,
+                "tp2_sent": False,
+                "open_time": now
+            }
     except Exception as e:
         print(f"خطا در تحلیل ۱ دقیقه: {e}")
 
 # ==========================================
-# ۷. تحلیل بازار
+# ۷. سیگنال تضمینی (فقط با تأییدیه کامل)
+# ==========================================
+def analyze_guaranteed_and_send(message):
+    try:
+        now = pd.Timestamp.now(tz="Asia/Tehran")
+        df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
+        if df is None or len(df) < 50:
+            bot.reply_to(message, "داده کافی برای تحلیل وجود ندارد.")
+            return
+        ha = calculate_heikin_ashi(df)
+        bb = calculate_bollinger(df)
+        rsi = calculate_rsi(df)
+        obv = calculate_obv(df)
+        last_bb = bb.iloc[-1]
+        last_rsi = float(rsi.iloc[-1])
+        last_ha = ha.iloc[-1]
+        prev_ha = ha.iloc[-2]
+        last_close = float(df["close"].iloc[-1])
+        prev_close = float(df["close"].iloc[-2])
+        obv_change = obv.iloc[-1] - obv.iloc[-OBV_LOOKBACK]
+        obv_bullish = obv_change > 0
+        obv_bearish = obv_change < 0
+        ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
+        ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
+        prev_ha_bearish = prev_ha["HA_Close"] < prev_ha["HA_Open"]
+        prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
+        near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
+        near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
+        momentum_up = last_close > prev_close + MOMENTUM
+        momentum_down = last_close < prev_close - MOMENTUM
+        body = abs(last_ha["HA_Close"] - last_ha["HA_Open"])
+
+        buy_confirmations = 0
+        sell_confirmations = 0
+        if ha_bullish: buy_confirmations += 1
+        if ha_bearish: sell_confirmations += 1
+        if prev_ha_bearish and ha_bullish: buy_confirmations += 1
+        if prev_ha_bullish and ha_bearish: sell_confirmations += 1
+        if near_lower: buy_confirmations += 1
+        if near_upper: sell_confirmations += 1
+        if momentum_up: buy_confirmations += 1
+        if momentum_down: sell_confirmations += 1
+        if obv_bullish: buy_confirmations += 1
+        if obv_bearish: sell_confirmations += 1
+        if body > MIN_BODY: buy_confirmations += 1; sell_confirmations += 1
+        if last_rsi < RSI_BUY_MAX: buy_confirmations += 1
+        if last_rsi > RSI_SELL_MIN: sell_confirmations += 1
+
+        # شرط تضمینی: همه تأییدیه‌ها (۷ از ۷)
+        if buy_confirmations >= 7:
+            direction = "BUY"
+        elif sell_confirmations >= 7:
+            direction = "SELL"
+        else:
+            bot.reply_to(
+                message,
+                "😉 رفیق جان\n"
+                "تأییدیه‌های لازم برای ارسال سیگنال وجود نداره\n"
+                "هر موقع شرایط اوکی بود، برات می‌فرستم"
+            )
+            return
+
+        entry = round(last_close, 2)
+        if direction == "BUY":
+            sl = round(entry - GUARANTEED_SL_PIPS * PIP_VALUE, 2)
+            tp1 = round(entry + GUARANTEED_TP1_PIPS * PIP_VALUE, 2)
+            tp2 = round(entry + GUARANTEED_TP2_PIPS * PIP_VALUE, 2)
+        else:
+            sl = round(entry + GUARANTEED_SL_PIPS * PIP_VALUE, 2)
+            tp1 = round(entry - GUARANTEED_TP1_PIPS * PIP_VALUE, 2)
+            tp2 = round(entry - GUARANTEED_TP2_PIPS * PIP_VALUE, 2)
+        # سیگنال تضمینی فقط تا TP2 (بدون TP3)
+        direction_fa = "خرید (Buy)" if direction == "BUY" else "فروش (Sell)"
+        emoji = "🟢" if direction == "BUY" else "🔴"
+        text = (
+            f"{emoji} سیگنال تضمینی {direction_fa}\n\n"
+            f"نماد: XAUUSD (طلا)\n"
+            f"تایم‌فریم: {TIMEFRAME}\n"
+            f"⚪ قیمت ورود: {entry:.2f}\n\n"
+            f"🔴 SL: {sl:.2f}\n\n"
+            f"🟢 TP1: {tp1:.2f}\n\n"
+            f"🟢 TP2: {tp2:.2f}\n\n"
+            f"زمان: {now.strftime('%Y-%m-%d %H:%M')} (ایران)"
+        )
+        send_to_user_and_channel(text)
+        with signal_lock:
+            active_signals["guaranteed"] = {
+                "direction": direction,
+                "entry": entry,
+                "sl": sl,
+                "tp1": tp1,
+                "tp2": tp2,
+                "tp3": 0,
+                "tp1_sent": False,
+                "tp2_sent": False,
+                "open_time": now
+            }
+    except Exception as e:
+        print(f"خطا در سیگنال تضمینی: {e}")
+        try:
+            bot.reply_to(message, f"خطا در سیگنال تضمینی: {e}")
+        except Exception:
+            pass
+
+# ==========================================
+# ۸. تحلیل بازار
 # ==========================================
 def send_market_analysis(message):
     try:
@@ -530,7 +642,7 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۸. گزارشات سیگنال
+# ۹. گزارشات سیگنال
 # ==========================================
 def build_signal_report(period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
@@ -573,25 +685,6 @@ def build_signal_report(period):
     return text
 
 # ==========================================
-# ۹. وضعیت سیگنال فعال
-# ==========================================
-def send_status(message):
-    with signal_lock:
-        s = active_signal
-    if s:
-        text = (
-            f"سیگنال فعال: {s['direction']}\n"
-            f"ورود: {s['entry']}\nSL: {s['sl']}\n"
-            f"TP1: {s['tp1']} (زده شده: {s['tp1_sent']})\n"
-            f"TP2: {s['tp2']} (زده شده: {s['tp2_sent']})\n"
-            f"TP3: {s['tp3']}\n"
-            f"زمان باز شدن: {s['open_time'].strftime('%Y-%m-%d %H:%M')}"
-        )
-    else:
-        text = "هیچ سیگنال فعالی وجود ندارد."
-    bot.reply_to(message, text)
-
-# ==========================================
 # ۱۰. منوی اصلی (Reply Keyboard)
 # ==========================================
 def main_reply_keyboard():
@@ -599,7 +692,7 @@ def main_reply_keyboard():
     btn1 = telebot.types.KeyboardButton("📊 تحلیل بازار")
     btn2 = telebot.types.KeyboardButton("📈 گزارشات سیگنال‌ها")
     btn3 = telebot.types.KeyboardButton("⚡ سیگنال ۱ دقیقه")
-    btn4 = telebot.types.KeyboardButton("📌 وضعیت سیگنال")
+    btn4 = telebot.types.KeyboardButton("🎯 سیگنال تضمینی")
     keyboard.add(btn1, btn2, btn3, btn4)
     return keyboard
 
@@ -629,9 +722,9 @@ def handle_reports_menu(message):
 def handle_signal_1m(message):
     analyze_1m_and_send()
 
-@bot.message_handler(func=lambda msg: msg.text == "📌 وضعیت سیگنال")
-def handle_status(message):
-    send_status(message)
+@bot.message_handler(func=lambda msg: msg.text == "🎯 سیگنال تضمینی")
+def handle_guaranteed(message):
+    analyze_guaranteed_and_send(message)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("rep_"))
 def handle_report_callback(call):
@@ -706,5 +799,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (24/7 + Channel + Soft 5m Signal + 1m Always Signal)... 🚀")
+    print("Gold Bot is running (24/7 + Channel + Multi-Monitor + Guaranteed Signal)... 🚀")
     run_server()
