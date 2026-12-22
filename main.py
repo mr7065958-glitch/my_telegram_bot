@@ -62,7 +62,6 @@ def get_db_connection():
     return psycopg2.connect(DATABASE_URL, sslmode="require")
 
 def init_db():
-    """ساخت جدول تاریخچه سیگنال‌ها در صورت وجود نداشتن"""
     try:
         conn = get_db_connection()
         cur = conn.cursor()
@@ -88,7 +87,6 @@ def init_db():
         print(f"خطا در ساخت جدول: {e}")
 
 def save_signal_result_to_db(sig, result):
-    """ذخیره نتیجه سیگنال در دیتابیس"""
     try:
         conn = get_db_connection()
         cur = conn.cursor()
@@ -113,7 +111,6 @@ def save_signal_result_to_db(sig, result):
         print(f"خطا در ذخیره سیگنال در دیتابیس: {e}")
 
 def fetch_signal_history_from_db(start_time):
-    """دریافت سیگنال‌های ۵ دقیقه‌ای از دیتابیس از زمان مشخص"""
     try:
         conn = get_db_connection()
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -214,59 +211,61 @@ analyze_lock = threading.Lock()
 signal_lock = threading.Lock()
 active_signals = {}
 
-SL_MESSAGES = [
-    "ضرر بخشی از بازاره، مهم مدیریت سرمایه‌ست. نفس عمیق بکش، دفعه بعد بهتره 💪",
-    "این معامله نشد، ولی سیستم و انضباطت عالیه. بازار همیشه فرصت جدید میده 🌱",
-    "یه استاپ خوردن دلیل شکست نیست، نشانه‌ی حرفه‌ای بودنته که ریسک رو محدود کردی. ادامه بده 🚀",
-    "امروز شاید نه، ولی فردا روز جدیدیه. مهم اینه که حسابت امن مونده و تجربه‌ات بیشتر شده 📈",
-    "خونسرد باش رفیق، تریدرهای موفق هم ضرر میکنن. مهم اینه که هر بار قوی‌تر برگردی 💎",
-    "استاپ خوردی؟ اشکال نداره. تو ریسکت رو کنترل کردی و این خودش یه برد بزرگه. به مسیرت ادامه بده 🌟",
-    "بازار همیشه حق با ما نیست، ولی ما همیشه می‌تونیم یاد بگیریم. این یه درس کوچیک بود، نه پایان راه 📚",
-]
-
-TP3_MESSAGES = [
-    "🎉🎊 آفرین رفیق! TP3 هم زده شد! 🚀💰 عجب تریدی بود! به خودت افتخار کن، مدیریت و صبرت جواب داد. حالا سودت رو جشن بگیر 🥳🔥",
-    "💎🏆 تبریک! TP3 فتح شد! 🎯🚀 این یعنی استراتژی و مدیریتت عالی کار کرده. یه استراحت کن و از سودت لذت ببر ☕️😎",
-    "🥳🎈 بوووم! TP3 هم زده شد! 🎊💰 ربات و مدیریت تو یه تیم عالی ساختن. به خودت افتخار کن و آماده باش برای ترید بعدی 🚀✨",
-    "🔥🚀 آفرین! TP3 رو هم زدی! 🎯💵 این سود نتیجه‌ی صبر و دیسیپلینه. حالا یه قدم برقص و انرژی بگیر 🕺💃",
-]
-
-def send_to_user_and_channel(text):
+def send_signal_and_get_id(text):
+    """ارسال پیام سیگنال به کاربر و کانال و برگرداندن message_id"""
+    user_msg_id = None
+    channel_msg_id = None
     try:
-        bot.send_message(MY_CHAT_ID, text)
+        sent_user = bot.send_message(MY_CHAT_ID, text)
+        user_msg_id = sent_user.message_id
     except Exception as e:
         print(f"خطا ارسال به کاربر: {e}")
     if CHANNEL_ID:
         try:
-            bot.send_message(CHANNEL_ID, text)
+            sent_channel = bot.send_message(CHANNEL_ID, text)
+            channel_msg_id = sent_channel.message_id
         except Exception as e:
             print(f"خطا ارسال به کانال: {e}")
+    return user_msg_id, channel_msg_id
+
+def send_reply_to_signal(sig, text):
+    """ارسال پیام به‌صورت ریپلای روی سیگنال اصلی"""
+    user_msg_id = sig.get("user_msg_id")
+    channel_msg_id = sig.get("channel_msg_id")
+    try:
+        if user_msg_id:
+            bot.send_message(MY_CHAT_ID, text, reply_to_message_id=user_msg_id)
+        else:
+            bot.send_message(MY_CHAT_ID, text)
+    except Exception as e:
+        print(f"خطا ارسال ریپلای به کاربر: {e}")
+    if CHANNEL_ID:
+        try:
+            if channel_msg_id:
+                bot.send_message(CHANNEL_ID, text, reply_to_message_id=channel_msg_id)
+            else:
+                bot.send_message(CHANNEL_ID, text)
+        except Exception as e:
+            print(f"خطا ارسال ریپلای به کانال: {e}")
 
 def send_sl_message(sig):
-    text = f"❌ حد ضرر فعال شد\n\n" + random.choice(SL_MESSAGES)
-    send_to_user_and_channel(text)
+    text = "❌ قیمت به حد ضرر برخورد کرد"
+    send_reply_to_signal(sig, text)
     save_signal_result_to_db(sig, "SL")
 
 def send_tp1_message(sig):
-    text = (
-        f"🎯 رفیق قیمت به TP1 برخورد کرده!\n\n"
-        "پله اول زده شد؛ بخشی از سودت رو ببند و پوزیشن رو سبک کن. "
-        "ادامه مسیر تا TP2 هم جذابه 😉"
-    )
-    send_to_user_and_channel(text)
+    text = "✅ TP 1 تاچ شد"
+    send_reply_to_signal(sig, text)
     save_signal_result_to_db(sig, "TP1")
 
 def send_tp2_message(sig):
-    text = (
-        f"🔒 رفیق قیمت به TP2 رسید!\n\n"
-        "عالی بود! حالا حتماً **بخشی از سودت رو ببند** و **حد ضرر باقی‌مونده رو بیار روی نقطه ورود (ریسک‌فری کامل)** تا خیالت راحت بشه."
-    )
-    send_to_user_and_channel(text)
+    text = "✅ TP 2 تاچ شد"
+    send_reply_to_signal(sig, text)
     save_signal_result_to_db(sig, "TP2")
 
 def send_tp3_message(sig):
-    text = f"🏁 حد سود سوم فعال شد!\n\n" + random.choice(TP3_MESSAGES)
-    send_to_user_and_channel(text)
+    text = "✅ FULL TARGET"
+    send_reply_to_signal(sig, text)
     save_signal_result_to_db(sig, "TP3")
 
 def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, strength="متوسط"):
@@ -284,7 +283,7 @@ def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, 
         f"🟢 TP3: {tp3:.2f}\n\n"
         f"زمان: {now.strftime('%Y-%m-%d %H:%M')} (ایران)"
     )
-    send_to_user_and_channel(text)
+    return send_signal_and_get_id(text)
 
 # ==========================================
 # ۵. مانیتور زنده TP/SL
@@ -445,7 +444,7 @@ def analyze_and_send():
             tp1 = round(entry - TP1_PIPS * PIP_VALUE, 2)
             tp2 = round(entry - TP2_PIPS * PIP_VALUE, 2)
             tp3 = round(entry - TP3_PIPS * PIP_VALUE, 2)
-        send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, strength=strength)
+        user_msg_id, channel_msg_id = send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, strength=strength)
         with signal_lock:
             active_signals["5m"] = {
                 "direction": direction,
@@ -457,7 +456,9 @@ def analyze_and_send():
                 "tp1_sent": False,
                 "tp2_sent": False,
                 "open_time": now,
-                "source": "5m"
+                "source": "5m",
+                "user_msg_id": user_msg_id,
+                "channel_msg_id": channel_msg_id
             }
         last_signal_direction = direction
         last_signal_time = now
@@ -540,7 +541,7 @@ def analyze_1m_and_send():
             tp1 = round(entry - TP1_PIPS * PIP_VALUE, 2)
             tp2 = round(entry - TP2_PIPS * PIP_VALUE, 2)
             tp3 = round(entry - TP3_PIPS * PIP_VALUE, 2)
-        send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf="1m", strength=strength)
+        user_msg_id, channel_msg_id = send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf="1m", strength=strength)
         with signal_lock:
             active_signals["1m"] = {
                 "direction": direction,
@@ -552,7 +553,9 @@ def analyze_1m_and_send():
                 "tp1_sent": False,
                 "tp2_sent": False,
                 "open_time": now,
-                "source": "1m"
+                "source": "1m",
+                "user_msg_id": user_msg_id,
+                "channel_msg_id": channel_msg_id
             }
     except Exception as e:
         print(f"خطا در تحلیل ۱ دقیقه: {e}")
@@ -640,7 +643,7 @@ def analyze_guaranteed_and_send(message):
             f"🟢 TP2: {tp2:.2f}\n\n"
             f"زمان: {now.strftime('%Y-%m-%d %H:%M')} (ایران)"
         )
-        send_to_user_and_channel(text)
+        user_msg_id, channel_msg_id = send_signal_and_get_id(text)
         with signal_lock:
             active_signals["guaranteed"] = {
                 "direction": direction,
@@ -652,7 +655,9 @@ def analyze_guaranteed_and_send(message):
                 "tp1_sent": False,
                 "tp2_sent": False,
                 "open_time": now,
-                "source": "guaranteed"
+                "source": "guaranteed",
+                "user_msg_id": user_msg_id,
+                "channel_msg_id": channel_msg_id
             }
     except Exception as e:
         print(f"خطا در سیگنال تضمینی: {e}")
@@ -897,5 +902,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (Supabase Persistent History + 24/7 + Channel)... 🚀")
+    print("Gold Bot is running (Reply-to-Signal + Persistent History + Next Signal After Any Hit)... 🚀")
     run_server()
