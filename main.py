@@ -33,9 +33,9 @@ SIGNAL_5M_START_HOUR = 9
 SIGNAL_5M_END_HOUR = 21
 
 # استراتژی: Heikin Ashi + Bollinger + ADX
-BAND_PROXIMITY = 5.0       # فاصله از باند (۵ دلار)
+BAND_PROXIMITY = 5.0
 ADX_PERIOD = 14
-ADX_THRESHOLD = 20         # حداقل قدرت روند (متوسط)
+ADX_THRESHOLD = 20
 
 PIP_VALUE = 0.1
 SL_PIPS = 30
@@ -104,15 +104,22 @@ def save_signal_result_to_db(sig, result):
     except Exception as e:
         print(f"خطا در ذخیره سیگنال در دیتابیس: {e}")
 
-def fetch_signal_history_from_db(start_time):
+def fetch_signal_history_from_db(start_time, end_time=None):
     try:
         conn = get_db_connection()
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute("""
-            SELECT * FROM signal_history
-            WHERE time >= %s AND source = '5m'
-            ORDER BY time ASC;
-        """, (start_time,))
+        if end_time:
+            cur.execute("""
+                SELECT * FROM signal_history
+                WHERE time >= %s AND time < %s AND source = '5m'
+                ORDER BY time ASC;
+            """, (start_time, end_time))
+        else:
+            cur.execute("""
+                SELECT * FROM signal_history
+                WHERE time >= %s AND source = '5m'
+                ORDER BY time ASC;
+            """, (start_time,))
         rows = cur.fetchall()
         cur.close()
         conn.close()
@@ -374,7 +381,6 @@ def analyze_and_send():
             print(f"بررسی {now.strftime('%H:%M')} - سیگنالی نیست (ADX={last_adx:.1f}).")
             return
         direction = "BUY" if buy_signal else "SELL"
-        # تعیین قدرت بر اساس ADX
         if last_adx >= 30:
             strength = "قوی"
         elif last_adx >= 25:
@@ -422,7 +428,7 @@ def analyze_and_send():
         analyze_lock.release()
 
 # ==========================================
-# ۷. سیگنال ۱ دقیقه‌ای (Heikin + Bollinger + ADX)
+# ۷. سیگنال ۱ دقیقه‌ای
 # ==========================================
 def analyze_1m_and_send():
     try:
@@ -437,15 +443,11 @@ def analyze_1m_and_send():
         last_bb = bb.iloc[-1]
         last_adx = float(adx_series.iloc[-1]) if not pd.isna(adx_series.iloc[-1]) else 0
         last_ha = ha.iloc[-1]
-        prev_ha = ha.iloc[-2]
         last_close = float(df["close"].iloc[-1])
         ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
         ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
-        prev_ha_bearish = prev_ha["HA_Close"] < prev_ha["HA_Open"]
-        prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
         near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
         near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
-        # تعیین جهت بر اساس Heikin و Bollinger (حتی بدون ADX)
         if ha_bullish and near_lower:
             direction = "BUY"
         elif ha_bearish and near_upper:
@@ -456,7 +458,6 @@ def analyze_1m_and_send():
             direction = "SELL"
         else:
             direction = "BUY"
-        # قدرت بر اساس ADX
         if last_adx >= 30:
             strength = "قوی"
         elif last_adx >= 25:
@@ -494,7 +495,7 @@ def analyze_1m_and_send():
         print(f"خطا در تحلیل ۱ دقیقه: {e}")
 
 # ==========================================
-# ۸. سیگنال تضمینی (Heikin + Bollinger + ADX خیلی قوی)
+# ۸. سیگنال تضمینی
 # ==========================================
 def analyze_guaranteed_and_send(message):
     try:
@@ -517,7 +518,6 @@ def analyze_guaranteed_and_send(message):
         prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
         near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
         near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
-        # شرط تضمینی: Heikin برگشتی + نزدیکی به باند + ADX بالای ۳۰
         buy_ok = ha_bullish and prev_ha_bearish and near_lower and last_adx >= 30
         sell_ok = ha_bearish and prev_ha_bullish and near_upper and last_adx >= 30
         if not buy_ok and not sell_ok:
@@ -589,7 +589,6 @@ def send_market_analysis(message):
         last_ha = ha.iloc[-1]
         last_close = float(df["close"].iloc[-1])
         last_adx = float(adx_series.iloc[-1]) if not pd.isna(adx_series.iloc[-1]) else 0
-
         sma20 = df["close"].rolling(20).mean()
         slope = sma20.iloc[-1] - sma20.iloc[-5]
         ha_bull = last_ha["HA_Close"] > last_ha["HA_Open"]
@@ -601,18 +600,15 @@ def send_market_analysis(message):
             trend = "نزولی"
         else:
             trend = "رنج / در حال تصمیم‌گیری"
-
         if last_adx >= 40:
             prediction = "روند بسیار قوی؛ احتمال ادامه روند فعلی در ۳-۶ ساعت آینده بالاست."
         elif last_adx >= 25:
             prediction = "روند متوسط؛ احتمال ادامه روند با نوسان وجود دارد."
         else:
             prediction = "بازار رنج؛ احتمال حرکت دوطرفه یا شکست از سقف/کف."
-
         recent = df.iloc[-50:]
         support = float(recent["low"].min())
         resistance = float(recent["high"].max())
-
         if trend.startswith("رنج"):
             break_direction = "احتمال شکست از بالا (با توجه به نزدیکی به مقاومت)" if last_close > (support + resistance) / 2 else "احتمال شکست از پایین (با توجه به نزدیکی به حمایت)"
             reversal = break_direction
@@ -623,7 +619,6 @@ def send_market_analysis(message):
                 reversal = "احتمال برگشت صعودی از حمایت فعلی"
             else:
                 reversal = "ادامه روند فعلی محتمل‌تر است"
-
         text = (
             f"📊 تحلیل جامع بازار طلا\n\n"
             f"💰 قیمت فعلی: {last_close:.2f}\n"
@@ -640,32 +635,34 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۱۰. گزارشات سیگنال
+# ۱۰. گزارشات سیگنال (بازه اصلاح‌شده)
 # ==========================================
 def build_signal_report(period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
     if period == "daily":
-        if now.hour >= 21:
-            start = now.replace(hour=21, minute=0, second=0, microsecond=0)
-        elif now.hour < 9:
-            start = (now - timedelta(days=1)).replace(hour=21, minute=0, second=0, microsecond=0)
-        else:
+        # گزارش امروز: از ۹ صبح امروز تا ۹ شب امروز
+        if now.hour < 21:
             return "⏳ هنوز زمان گزارش روزانه نرسیده (بعد از ساعت ۹ شب امتحان کن)."
+        start = now.replace(hour=9, minute=0, second=0, microsecond=0)
+        end = now.replace(hour=21, minute=0, second=0, microsecond=0)
         label = "روزانه"
+        filtered = fetch_signal_history_from_db(start, end)
     elif period == "weekly":
         days_since_monday = now.weekday()
         monday = now - timedelta(days=days_since_monday)
-        monday = monday.replace(hour=0, minute=0, second=0, microsecond=0)
-        start = monday
-        label = "هفتگی"
+        monday = monday.replace(hour=9, minute=0, second=0, microsecond=0)
         if not (now.weekday() == 4 and now.hour >= 21) and now.weekday() < 4:
             return "⏳ هنوز زمان گزارش هفتگی نرسیده (بعد از ۹ شب جمعه امتحان کن)."
         if now.weekday() in (5, 6):
-            start = monday - timedelta(days=7)
+            monday = monday - timedelta(days=7)
+        friday = monday + timedelta(days=4)
+        end = friday.replace(hour=21, minute=0, second=0, microsecond=0)
+        start = monday
+        label = "هفتگی"
+        filtered = fetch_signal_history_from_db(start, end)
     else:
         return "بازه نامعتبر."
 
-    filtered = fetch_signal_history_from_db(start)
     if not filtered:
         return f"📊 گزارش {label}: هیچ سیگنالی در این بازه ثبت نشده است."
 
@@ -799,5 +796,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (Heikin+Bollinger+ADX + Reply-to-Signal + Supabase)... 🚀")
+    print("Gold Bot is running (Heikin+Bollinger+ADX + Report Fixed)... 🚀")
     run_server()
