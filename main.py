@@ -32,16 +32,10 @@ OPPOSITE_COOLDOWN_SECONDS = 1800
 SIGNAL_5M_START_HOUR = 9
 SIGNAL_5M_END_HOUR = 21
 
-MIN_BODY = 1.5
-BAND_PROXIMITY = 5.0
-MOMENTUM = 0.2
-
-RSI_PERIOD = 14
-RSI_BUY_MAX = 70
-RSI_SELL_MIN = 30
-
-OBV_LOOKBACK = 10
-MIN_ATR = 0.8
+# استراتژی: Heikin Ashi + Bollinger + ADX
+BAND_PROXIMITY = 5.0       # فاصله از باند (۵ دلار)
+ADX_PERIOD = 14
+ADX_THRESHOLD = 20         # حداقل قدرت روند (متوسط)
 
 PIP_VALUE = 0.1
 SL_PIPS = 30
@@ -177,30 +171,24 @@ def calculate_bollinger(df, period=20, std=2.0):
     lower = sma - (rolling_std * std)
     return pd.DataFrame({"BB_Upper": upper, "BB_Lower": lower, "BB_Mid": sma})
 
-def calculate_rsi(df, period=RSI_PERIOD):
-    delta = df["close"].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-    rs = gain / loss
-    return 100 - (100 / (1 + rs))
-
-def calculate_obv(df):
-    obv = [0]
-    for i in range(1, len(df)):
-        if df["close"].iloc[i] > df["close"].iloc[i-1]:
-            obv.append(obv[-1] + df["volume"].iloc[i])
-        elif df["close"].iloc[i] < df["close"].iloc[i-1]:
-            obv.append(obv[-1] - df["volume"].iloc[i])
-        else:
-            obv.append(obv[-1])
-    return pd.Series(obv, index=df.index)
-
-def calculate_atr(df, period=14):
-    high_low = df["high"] - df["low"]
-    high_close = np.abs(df["high"] - df["close"].shift())
-    low_close = np.abs(df["low"] - df["close"].shift())
-    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-    return tr.rolling(window=period).mean()
+def calculate_adx(df, period=ADX_PERIOD):
+    high = df["high"]
+    low = df["low"]
+    close = df["close"]
+    plus_dm = high.diff()
+    minus_dm = -low.diff()
+    plus_dm = plus_dm.where((plus_dm > minus_dm) & (plus_dm > 0), 0.0)
+    minus_dm = minus_dm.where((minus_dm > plus_dm) & (minus_dm > 0), 0.0)
+    tr1 = high - low
+    tr2 = (high - close.shift()).abs()
+    tr3 = (low - close.shift()).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    atr = tr.rolling(window=period).mean()
+    plus_di = 100 * (plus_dm.rolling(window=period).mean() / atr)
+    minus_di = 100 * (minus_dm.rolling(window=period).mean() / atr)
+    dx = 100 * ((plus_di - minus_di).abs() / (plus_di + minus_di))
+    adx = dx.rolling(window=period).mean()
+    return adx
 
 # ==========================================
 # ۴. وضعیت‌ها و پیام‌ها
@@ -212,7 +200,6 @@ signal_lock = threading.Lock()
 active_signals = {}
 
 def send_signal_and_get_id(text):
-    """ارسال پیام سیگنال به کاربر و کانال و برگرداندن message_id"""
     user_msg_id = None
     channel_msg_id = None
     try:
@@ -229,7 +216,6 @@ def send_signal_and_get_id(text):
     return user_msg_id, channel_msg_id
 
 def send_reply_to_signal(sig, text):
-    """ارسال پیام به‌صورت ریپلای روی سیگنال اصلی"""
     user_msg_id = sig.get("user_msg_id")
     channel_msg_id = sig.get("channel_msg_id")
     try:
@@ -346,7 +332,7 @@ def live_monitor_loop():
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۶. تحلیل ۵ دقیقه‌ای
+# ۶. تحلیل ۵ دقیقه‌ای (Heikin + Bollinger + ADX)
 # ==========================================
 def analyze_and_send():
     global last_signal_direction, last_signal_time
@@ -362,71 +348,39 @@ def analyze_and_send():
             return
         ha = calculate_heikin_ashi(df)
         bb = calculate_bollinger(df)
-        rsi = calculate_rsi(df)
-        obv = calculate_obv(df)
-        atr = calculate_atr(df)
+        adx_series = calculate_adx(df)
         last_bb = bb.iloc[-1]
-        last_rsi = float(rsi.iloc[-1])
-        last_atr = float(atr.iloc[-1]) if not pd.isna(atr.iloc[-1]) else 0
-        if pd.isna(last_bb["BB_Lower"]) or pd.isna(last_bb["BB_Upper"]) or np.isnan(last_rsi):
+        last_adx = float(adx_series.iloc[-1]) if not pd.isna(adx_series.iloc[-1]) else 0
+        if pd.isna(last_bb["BB_Lower"]) or pd.isna(last_bb["BB_Upper"]):
             return
         with signal_lock:
             if "5m" in active_signals:
                 return
-        if last_atr < MIN_ATR:
-            print(f"ATR پایین ({last_atr:.2f}) - سیگنال ۵ دقیقه صادر نمی‌شود.")
+        if last_adx < ADX_THRESHOLD:
+            print(f"ADX پایین ({last_adx:.1f}) - بازار رنج، سیگنال صادر نمی‌شود.")
             return
         last_ha = ha.iloc[-1]
         prev_ha = ha.iloc[-2]
         last_close = float(df["close"].iloc[-1])
-        prev_close = float(df["close"].iloc[-2])
-        obv_change = obv.iloc[-1] - obv.iloc[-OBV_LOOKBACK]
-        obv_bullish = obv_change > 0
-        obv_bearish = obv_change < 0
         ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
         ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
         prev_ha_bearish = prev_ha["HA_Close"] < prev_ha["HA_Open"]
         prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
         near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
         near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
-        momentum_up = last_close > prev_close + MOMENTUM
-        momentum_down = last_close < prev_close - MOMENTUM
-        body = abs(last_ha["HA_Close"] - last_ha["HA_Open"])
-
-        buy_confirmations = 0
-        if ha_bullish: buy_confirmations += 1
-        if prev_ha_bearish and ha_bullish: buy_confirmations += 1
-        if near_lower: buy_confirmations += 1
-        if momentum_up: buy_confirmations += 1
-        if obv_bullish: buy_confirmations += 1
-        if body > MIN_BODY: buy_confirmations += 1
-        if last_rsi < RSI_BUY_MAX: buy_confirmations += 1
-
-        sell_confirmations = 0
-        if ha_bearish: sell_confirmations += 1
-        if prev_ha_bullish and ha_bearish: sell_confirmations += 1
-        if near_upper: sell_confirmations += 1
-        if momentum_down: sell_confirmations += 1
-        if obv_bearish: sell_confirmations += 1
-        if body > MIN_BODY: sell_confirmations += 1
-        if last_rsi > RSI_SELL_MIN: sell_confirmations += 1
-
-        if buy_confirmations < 3 and sell_confirmations < 3:
+        buy_signal = ha_bullish and prev_ha_bearish and near_lower
+        sell_signal = ha_bearish and prev_ha_bullish and near_upper
+        if not buy_signal and not sell_signal:
+            print(f"بررسی {now.strftime('%H:%M')} - سیگنالی نیست (ADX={last_adx:.1f}).")
             return
-        if buy_confirmations >= sell_confirmations:
-            direction = "BUY"
-            confirmations = buy_confirmations
-        else:
-            direction = "SELL"
-            confirmations = sell_confirmations
-
-        if confirmations >= 5:
+        direction = "BUY" if buy_signal else "SELL"
+        # تعیین قدرت بر اساس ADX
+        if last_adx >= 30:
             strength = "قوی"
-        elif confirmations >= 4:
+        elif last_adx >= 25:
             strength = "متوسط"
         else:
             strength = "ضعیف"
-
         if last_signal_time is not None:
             elapsed = (now - last_signal_time).total_seconds()
             if elapsed < SIGNAL_COOLDOWN_SECONDS:
@@ -468,7 +422,7 @@ def analyze_and_send():
         analyze_lock.release()
 
 # ==========================================
-# ۷. سیگنال ۱ دقیقه‌ای
+# ۷. سیگنال ۱ دقیقه‌ای (Heikin + Bollinger + ADX)
 # ==========================================
 def analyze_1m_and_send():
     try:
@@ -479,57 +433,36 @@ def analyze_1m_and_send():
             return
         ha = calculate_heikin_ashi(df)
         bb = calculate_bollinger(df)
-        rsi = calculate_rsi(df)
-        obv = calculate_obv(df)
+        adx_series = calculate_adx(df)
         last_bb = bb.iloc[-1]
-        last_rsi = float(rsi.iloc[-1])
+        last_adx = float(adx_series.iloc[-1]) if not pd.isna(adx_series.iloc[-1]) else 0
         last_ha = ha.iloc[-1]
         prev_ha = ha.iloc[-2]
         last_close = float(df["close"].iloc[-1])
-        prev_close = float(df["close"].iloc[-2])
-        obv_change = obv.iloc[-1] - obv.iloc[-OBV_LOOKBACK]
-        obv_bullish = obv_change > 0
-        obv_bearish = obv_change < 0
         ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
         ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
         prev_ha_bearish = prev_ha["HA_Close"] < prev_ha["HA_Open"]
         prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
         near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
         near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
-        momentum_up = last_close > prev_close + MOMENTUM
-        momentum_down = last_close < prev_close - MOMENTUM
-        body = abs(last_ha["HA_Close"] - last_ha["HA_Open"])
-
-        buy_confirmations = 0
-        sell_confirmations = 0
-        if ha_bullish: buy_confirmations += 1
-        if ha_bearish: sell_confirmations += 1
-        if prev_ha_bearish and ha_bullish: buy_confirmations += 1
-        if prev_ha_bullish and ha_bearish: sell_confirmations += 1
-        if near_lower: buy_confirmations += 1
-        if near_upper: sell_confirmations += 1
-        if momentum_up: buy_confirmations += 1
-        if momentum_down: sell_confirmations += 1
-        if obv_bullish: buy_confirmations += 1
-        if obv_bearish: sell_confirmations += 1
-        if body > MIN_BODY: buy_confirmations += 1; sell_confirmations += 1
-        if last_rsi < RSI_BUY_MAX: buy_confirmations += 1
-        if last_rsi > RSI_SELL_MIN: sell_confirmations += 1
-
-        if buy_confirmations >= sell_confirmations:
+        # تعیین جهت بر اساس Heikin و Bollinger (حتی بدون ADX)
+        if ha_bullish and near_lower:
             direction = "BUY"
-            confirmations = buy_confirmations
-        else:
+        elif ha_bearish and near_upper:
             direction = "SELL"
-            confirmations = sell_confirmations
-
-        if confirmations >= 5:
+        elif ha_bullish:
+            direction = "BUY"
+        elif ha_bearish:
+            direction = "SELL"
+        else:
+            direction = "BUY"
+        # قدرت بر اساس ADX
+        if last_adx >= 30:
             strength = "قوی"
-        elif confirmations >= 3:
+        elif last_adx >= 25:
             strength = "متوسط"
         else:
             strength = "ضعیف"
-
         entry = round(last_close, 2)
         if direction == "BUY":
             sl = round(entry - SL_PIPS * PIP_VALUE, 2)
@@ -561,7 +494,7 @@ def analyze_1m_and_send():
         print(f"خطا در تحلیل ۱ دقیقه: {e}")
 
 # ==========================================
-# ۸. سیگنال تضمینی
+# ۸. سیگنال تضمینی (Heikin + Bollinger + ADX خیلی قوی)
 # ==========================================
 def analyze_guaranteed_and_send(message):
     try:
@@ -572,48 +505,22 @@ def analyze_guaranteed_and_send(message):
             return
         ha = calculate_heikin_ashi(df)
         bb = calculate_bollinger(df)
-        rsi = calculate_rsi(df)
-        obv = calculate_obv(df)
+        adx_series = calculate_adx(df)
         last_bb = bb.iloc[-1]
-        last_rsi = float(rsi.iloc[-1])
+        last_adx = float(adx_series.iloc[-1]) if not pd.isna(adx_series.iloc[-1]) else 0
         last_ha = ha.iloc[-1]
         prev_ha = ha.iloc[-2]
         last_close = float(df["close"].iloc[-1])
-        prev_close = float(df["close"].iloc[-2])
-        obv_change = obv.iloc[-1] - obv.iloc[-OBV_LOOKBACK]
-        obv_bullish = obv_change > 0
-        obv_bearish = obv_change < 0
         ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
         ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
         prev_ha_bearish = prev_ha["HA_Close"] < prev_ha["HA_Open"]
         prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
         near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
         near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
-        momentum_up = last_close > prev_close + MOMENTUM
-        momentum_down = last_close < prev_close - MOMENTUM
-        body = abs(last_ha["HA_Close"] - last_ha["HA_Open"])
-
-        buy_confirmations = 0
-        sell_confirmations = 0
-        if ha_bullish: buy_confirmations += 1
-        if ha_bearish: sell_confirmations += 1
-        if prev_ha_bearish and ha_bullish: buy_confirmations += 1
-        if prev_ha_bullish and ha_bearish: sell_confirmations += 1
-        if near_lower: buy_confirmations += 1
-        if near_upper: sell_confirmations += 1
-        if momentum_up: buy_confirmations += 1
-        if momentum_down: sell_confirmations += 1
-        if obv_bullish: buy_confirmations += 1
-        if obv_bearish: sell_confirmations += 1
-        if body > MIN_BODY: buy_confirmations += 1; sell_confirmations += 1
-        if last_rsi < RSI_BUY_MAX: buy_confirmations += 1
-        if last_rsi > RSI_SELL_MIN: sell_confirmations += 1
-
-        if buy_confirmations >= 7:
-            direction = "BUY"
-        elif sell_confirmations >= 7:
-            direction = "SELL"
-        else:
+        # شرط تضمینی: Heikin برگشتی + نزدیکی به باند + ADX بالای ۳۰
+        buy_ok = ha_bullish and prev_ha_bearish and near_lower and last_adx >= 30
+        sell_ok = ha_bearish and prev_ha_bullish and near_upper and last_adx >= 30
+        if not buy_ok and not sell_ok:
             bot.reply_to(
                 message,
                 "😉 رفیق جان\n"
@@ -621,7 +528,7 @@ def analyze_guaranteed_and_send(message):
                 "هر موقع شرایط اوکی بود، برات می‌فرستم"
             )
             return
-
+        direction = "BUY" if buy_ok else "SELL"
         entry = round(last_close, 2)
         if direction == "BUY":
             sl = round(entry - GUARANTEED_SL_PIPS * PIP_VALUE, 2)
@@ -677,19 +584,16 @@ def send_market_analysis(message):
             return
         ha = calculate_heikin_ashi(df)
         bb = calculate_bollinger(df)
-        rsi = calculate_rsi(df)
-        obv = calculate_obv(df)
-        atr = calculate_atr(df)
+        adx_series = calculate_adx(df)
         last_bb = bb.iloc[-1]
-        last_rsi = float(rsi.iloc[-1])
         last_ha = ha.iloc[-1]
         last_close = float(df["close"].iloc[-1])
-        last_atr = float(atr.iloc[-1])
+        last_adx = float(adx_series.iloc[-1]) if not pd.isna(adx_series.iloc[-1]) else 0
 
         sma20 = df["close"].rolling(20).mean()
         slope = sma20.iloc[-1] - sma20.iloc[-5]
         ha_bull = last_ha["HA_Close"] > last_ha["HA_Open"]
-        if abs(slope) < last_atr * 0.3:
+        if last_adx < 20:
             trend = "رنج / بدون روند مشخص"
         elif slope > 0 and ha_bull:
             trend = "صعودی"
@@ -698,20 +602,12 @@ def send_market_analysis(message):
         else:
             trend = "رنج / در حال تصمیم‌گیری"
 
-        score = 0
-        if last_rsi > 60: score += 2
-        elif last_rsi < 40: score -= 2
-        obv_change = obv.iloc[-1] - obv.iloc[-10]
-        if obv_change > 0: score += 1
-        elif obv_change < 0: score -= 1
-        if last_close > sma20.iloc[-1]: score += 1
-        else: score -= 1
-        if score >= 3:
-            prediction = "احتمال بالای حرکت صعودی در ۳ تا ۶ ساعت آینده"
-        elif score <= -3:
-            prediction = "احتمال بالای حرکت نزولی در ۳ تا ۶ ساعت آینده"
+        if last_adx >= 40:
+            prediction = "روند بسیار قوی؛ احتمال ادامه روند فعلی در ۳-۶ ساعت آینده بالاست."
+        elif last_adx >= 25:
+            prediction = "روند متوسط؛ احتمال ادامه روند با نوسان وجود دارد."
         else:
-            prediction = "احتمال حرکت دوطرفه یا رنج در ۳ تا ۶ ساعت آینده"
+            prediction = "بازار رنج؛ احتمال حرکت دوطرفه یا شکست از سقف/کف."
 
         recent = df.iloc[-50:]
         support = float(recent["low"].min())
@@ -721,9 +617,9 @@ def send_market_analysis(message):
             break_direction = "احتمال شکست از بالا (با توجه به نزدیکی به مقاومت)" if last_close > (support + resistance) / 2 else "احتمال شکست از پایین (با توجه به نزدیکی به حمایت)"
             reversal = break_direction
         else:
-            if trend == "صعودی" and last_rsi > 70:
+            if trend == "صعودی" and last_close >= resistance * 0.998:
                 reversal = "احتمال برگشت نزولی از مقاومت فعلی"
-            elif trend == "نزولی" and last_rsi < 30:
+            elif trend == "نزولی" and last_close <= support * 1.002:
                 reversal = "احتمال برگشت صعودی از حمایت فعلی"
             else:
                 reversal = "ادامه روند فعلی محتمل‌تر است"
@@ -732,6 +628,7 @@ def send_market_analysis(message):
             f"📊 تحلیل جامع بازار طلا\n\n"
             f"💰 قیمت فعلی: {last_close:.2f}\n"
             f"📈 روند فعلی: {trend}\n"
+            f"💪 قدرت روند (ADX): {last_adx:.1f}\n"
             f"🔮 پیش‌بینی ۳-۶ ساعت آینده: {prediction}\n"
             f"🛡 حمایت مهم: {support:.2f}\n"
             f"⚔️ مقاومت مهم: {resistance:.2f}\n"
@@ -902,5 +799,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (Reply-to-Signal + Persistent History + Next Signal After Any Hit)... 🚀")
+    print("Gold Bot is running (Heikin+Bollinger+ADX + Reply-to-Signal + Supabase)... 🚀")
     run_server()
