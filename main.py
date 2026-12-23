@@ -23,16 +23,18 @@ PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onre
 
 TIMEFRAME = "5m"
 CHECK_INTERVAL_MINUTES = 5
-SIGNAL_COOLDOWN_SECONDS = 600
-OPPOSITE_COOLDOWN_SECONDS = 1800
+
+# کول‌داون‌های جدید (آسون‌تر)
+SIGNAL_COOLDOWN_SECONDS = 300      # ۵ دقیقه
+OPPOSITE_COOLDOWN_SECONDS = 900    # ۱۵ دقیقه
 
 SIGNAL_5M_START_HOUR = 9
 SIGNAL_5M_END_HOUR = 21
 
-# استراتژی: Heikin Ashi + Bollinger + ADX
-BAND_PROXIMITY = 5.0
+# استراتژی آسون‌تر (Heikin + Bollinger + ADX)
+BAND_PROXIMITY = 8.0
 ADX_PERIOD = 14
-ADX_THRESHOLD = 20
+ADX_THRESHOLD = 15
 
 PIP_VALUE = 0.1
 SL_PIPS = 30
@@ -46,7 +48,6 @@ GUARANTEED_TP2_PIPS = 100
 
 MONITOR_INTERVAL_SECONDS = 5
 
-# تاریخچه سیگنال‌ها (توی حافظه موقت)
 signal_history = []
 
 # ==========================================
@@ -213,7 +214,7 @@ def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, 
     return send_signal_and_get_id(text)
 
 # ==========================================
-# ۴. مانیتور زنده TP/SL
+# ۴. مانیتور زنده TP/SL (منطق جدید)
 # ==========================================
 def live_monitor_loop():
     while True:
@@ -230,10 +231,9 @@ def live_monitor_loop():
             for key, sig in signals_copy.items():
                 direction = sig["direction"]
                 sl, tp1, tp2, tp3 = sig["sl"], sig["tp1"], sig["tp2"], sig.get("tp3", 0)
-                already_profitable = sig.get("tp1_sent", False) or sig.get("tp2_sent", False)
                 hit = None
                 if direction == "BUY":
-                    if price <= sl and not already_profitable:
+                    if price <= sl:
                         hit = "SL"
                     elif tp3 and price >= tp3:
                         hit = "TP3"
@@ -242,7 +242,7 @@ def live_monitor_loop():
                     elif price >= tp1 and not sig.get("tp1_sent", False):
                         hit = "TP1"
                 else:
-                    if price >= sl and not already_profitable:
+                    if price >= sl:
                         hit = "SL"
                     elif tp3 and price <= tp3:
                         hit = "TP3"
@@ -251,7 +251,15 @@ def live_monitor_loop():
                     elif price <= tp1 and not sig.get("tp1_sent", False):
                         hit = "TP1"
                 if hit == "SL":
-                    send_sl_message(sig)
+                    # اگه قبلش TP1/TP2 خورده بود، سیگنال کنسل و پیام SL نمی‌ره
+                    if sig.get("tp1_sent", False) or sig.get("tp2_sent", False):
+                        # ثبت به عنوان آخرین TPی که خورده (برد)
+                        if sig.get("tp2_sent", False):
+                            record_signal_result(sig, "TP2")
+                        else:
+                            record_signal_result(sig, "TP1")
+                    else:
+                        send_sl_message(sig)
                     with signal_lock:
                         active_signals.pop(key, None)
                 elif hit == "TP3":
@@ -273,7 +281,7 @@ def live_monitor_loop():
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۵. تحلیل ۵ دقیقه‌ای (Heikin + Bollinger + ADX)
+# ۵. تحلیل ۵ دقیقه‌ای (آسون‌تر)
 # ==========================================
 def analyze_and_send():
     global last_signal_direction, last_signal_time
@@ -301,16 +309,14 @@ def analyze_and_send():
             print(f"ADX پایین ({last_adx:.1f}) - بازار رنج، سیگنال صادر نمی‌شود.")
             return
         last_ha = ha.iloc[-1]
-        prev_ha = ha.iloc[-2]
         last_close = float(df["close"].iloc[-1])
         ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
         ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
-        prev_ha_bearish = prev_ha["HA_Close"] < prev_ha["HA_Open"]
-        prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
         near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
         near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
-        buy_signal = ha_bullish and prev_ha_bearish and near_lower
-        sell_signal = ha_bearish and prev_ha_bullish and near_upper
+        # شرط ساده: فقط کندل فعلی هم‌جهت + نزدیکی به باند
+        buy_signal = ha_bullish and near_lower
+        sell_signal = ha_bearish and near_upper
         if not buy_signal and not sell_signal:
             print(f"بررسی {now.strftime('%H:%M')} - سیگنالی نیست (ADX={last_adx:.1f}).")
             return
@@ -569,7 +575,7 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۹. گزارشات سیگنال (از حافظه موقت)
+# ۹. گزارشات سیگنال (فرمت جدید)
 # ==========================================
 def build_signal_report(period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
@@ -599,18 +605,24 @@ def build_signal_report(period):
     if not filtered:
         return f"📊 گزارش {label}: هیچ سیگنالی در این بازه ثبت نشده است."
 
+    total = len(filtered)
     sl_count = sum(1 for s in filtered if s["result"] == "SL")
     tp1_count = sum(1 for s in filtered if s["result"] == "TP1")
     tp2_count = sum(1 for s in filtered if s["result"] == "TP2")
     tp3_count = sum(1 for s in filtered if s["result"] == "TP3")
+    wins = tp1_count + tp2_count + tp3_count
+    losses = sl_count
+    win_rate = (wins / total * 100) if total > 0 else 0
 
     text = (
-        f"📊 گزارش {label} سیگنال‌ها\n\n"
-        f"✅️ TARGET : {tp1_count + tp2_count + tp3_count}\n"
-        f"❌️ SL : {sl_count}\n"
-        f"✅️ Tp 1 : {tp1_count}\n"
-        f"✅️ TP 2 : {tp2_count}\n"
-        f"✅️ TP 3 : {tp3_count}"
+        f"تعداد سیگنال : {total}\n"
+        f"سود : {wins}\n"
+        f"ضرر : {losses}\n\n"
+        f"Tp 1 : {tp1_count}\n\n"
+        f"Tp 2 : {tp2_count}\n\n"
+        f"Tp 3 : {tp3_count}\n\n"
+        f"Sl : {sl_count}\n\n"
+        f"وین ریت : {win_rate:.2f}"
     )
     return text
 
@@ -726,5 +738,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (In-Memory History + Heikin+Bollinger+ADX)... 🚀")
+    print("Gold Bot is running (Easy Mode + New Report Format + New Signal Logic)... 🚀")
     run_server()
