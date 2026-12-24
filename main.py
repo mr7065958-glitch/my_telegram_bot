@@ -33,14 +33,19 @@ SIGNAL_END_HOUR = 21
 STRUCTURE_LOOKBACK = 20
 RSI_PERIOD = 14
 RSI_DIVERGENCE_LOOKBACK = 30
-VOLUME_MULTIPLIER = 2.0
+VOLUME_MULTIPLIER = 1.5
 VWAP_PERIOD = 20
 
+# فیلتر ATR
+ATR_PERIOD = 14
+MIN_ATR_PIPS = 10  # حداقل ۱۰ پیپ (۱ دلار) برای تأیید نوسان
+
 PIP_VALUE = 0.1
-SL_PIPS = 30
-TP1_PIPS = 30
-TP2_PIPS = 60
-TP3_PIPS = 90
+SL_PIPS = 20
+TP1_PIPS = 20
+TP2_PIPS = 40
+TP3_PIPS = 60
+TP4_PIPS = 80
 
 MONITOR_INTERVAL_SECONDS = 5
 
@@ -86,6 +91,13 @@ def calculate_vwap(df, period=VWAP_PERIOD):
     typical_price = (df["high"] + df["low"] + df["close"]) / 3
     vwap = (typical_price * df["volume"]).rolling(window=period).sum() / df["volume"].rolling(window=period).sum()
     return vwap
+
+def calculate_atr(df, period=ATR_PERIOD):
+    high_low = df["high"] - df["low"]
+    high_close = np.abs(df["high"] - df["close"].shift())
+    low_close = np.abs(df["low"] - df["close"].shift())
+    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    return tr.rolling(window=period).mean()
 
 # ==========================================
 # ۳. تشخیص شکست ساختار و واگرایی
@@ -134,9 +146,15 @@ def check_strategy(df):
         return None, None
     rsi_series = calculate_rsi(df)
     vwap_series = calculate_vwap(df)
+    atr_series = calculate_atr(df)
     last_rsi = float(rsi_series.iloc[-1])
     last_vwap = float(vwap_series.iloc[-1])
     last_close = float(df["close"].iloc[-1])
+    last_atr = float(atr_series.iloc[-1]) if not pd.isna(atr_series.iloc[-1]) else 0
+    # فیلتر ATR: بازار باید نوسان کافی داشته باشه
+    if last_atr < MIN_ATR_PIPS * PIP_VALUE:
+        print(f"ATR پایین ({last_atr:.2f}) - بازار رنج، سیگنال صادر نمی‌شود.")
+        return None, None
     breakout_dir = detect_structure_break(df)
     if breakout_dir is None:
         return None, None
@@ -174,7 +192,8 @@ def record_signal_result(sig, result):
         "sl": sig["sl"],
         "tp1": sig["tp1"],
         "tp2": sig["tp2"],
-        "tp3": sig.get("tp3", 0),
+        "tp3": sig["tp3"],
+        "tp4": sig.get("tp4", 0),
         "result": result,
         "source": sig.get("source", "1m")
     })
@@ -230,11 +249,16 @@ def send_tp2_message(sig):
     record_signal_result(sig, "TP2")
 
 def send_tp3_message(sig):
-    text = "✅ FULL TARGET"
+    text = "✅ TP 3 تاچ شد"
     send_reply_to_signal(sig, text)
     record_signal_result(sig, "TP3")
 
-def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, strength="متوسط"):
+def send_tp4_message(sig):
+    text = "✅ FULL TARGET"
+    send_reply_to_signal(sig, text)
+    record_signal_result(sig, "TP4")
+
+def send_signal_message(direction, entry, sl, tp1, tp2, tp3, tp4, now, tf=TIMEFRAME, strength="متوسط"):
     direction_fa = "خرید (Buy)" if direction == "BUY" else "فروش (Sell)"
     emoji = "🟢" if direction == "BUY" else "🔴"
     strength_emoji = {"ضعیف": "🟡", "متوسط": "🟠", "قوی": "🔵"}.get(strength, "🟠")
@@ -247,6 +271,7 @@ def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, 
         f"🟢 TP1: {tp1:.2f}\n\n"
         f"🟢 TP2: {tp2:.2f}\n\n"
         f"🟢 TP3: {tp3:.2f}\n\n"
+        f"🟢 TP4: {tp4:.2f}\n\n"
         f"زمان: {now.strftime('%Y-%m-%d %H:%M')} (ایران)"
     )
     return send_signal_and_get_id(text)
@@ -268,12 +293,15 @@ def live_monitor_loop():
                 continue
             for key, sig in signals_copy.items():
                 direction = sig["direction"]
-                sl, tp1, tp2, tp3 = sig["sl"], sig["tp1"], sig["tp2"], sig.get("tp3", 0)
+                sl = sig["sl"]
+                tp1, tp2, tp3, tp4 = sig["tp1"], sig["tp2"], sig["tp3"], sig.get("tp4", 0)
                 hit = None
                 if direction == "BUY":
                     if price <= sl:
                         hit = "SL"
-                    elif tp3 and price >= tp3:
+                    elif tp4 and price >= tp4:
+                        hit = "TP4"
+                    elif price >= tp3 and not sig.get("tp3_sent", False):
                         hit = "TP3"
                     elif price >= tp2 and not sig.get("tp2_sent", False):
                         hit = "TP2"
@@ -282,15 +310,19 @@ def live_monitor_loop():
                 else:
                     if price >= sl:
                         hit = "SL"
-                    elif tp3 and price <= tp3:
+                    elif tp4 and price <= tp4:
+                        hit = "TP4"
+                    elif price <= tp3 and not sig.get("tp3_sent", False):
                         hit = "TP3"
                     elif price <= tp2 and not sig.get("tp2_sent", False):
                         hit = "TP2"
                     elif price <= tp1 and not sig.get("tp1_sent", False):
                         hit = "TP1"
                 if hit == "SL":
-                    if sig.get("tp1_sent", False) or sig.get("tp2_sent", False):
-                        if sig.get("tp2_sent", False):
+                    if sig.get("tp1_sent", False) or sig.get("tp2_sent", False) or sig.get("tp3_sent", False):
+                        if sig.get("tp3_sent", False):
+                            record_signal_result(sig, "TP3")
+                        elif sig.get("tp2_sent", False):
                             record_signal_result(sig, "TP2")
                         else:
                             record_signal_result(sig, "TP1")
@@ -298,10 +330,15 @@ def live_monitor_loop():
                         send_sl_message(sig)
                     with signal_lock:
                         active_signals.pop(key, None)
+                elif hit == "TP4":
+                    send_tp4_message(sig)
+                    with signal_lock:
+                        active_signals.pop(key, None)
                 elif hit == "TP3":
                     send_tp3_message(sig)
                     with signal_lock:
-                        active_signals.pop(key, None)
+                        if key in active_signals:
+                            active_signals[key]["tp3_sent"] = True
                 elif hit == "TP2":
                     send_tp2_message(sig)
                     with signal_lock:
@@ -350,12 +387,14 @@ def analyze_and_send():
             tp1 = round(entry + TP1_PIPS * PIP_VALUE, 2)
             tp2 = round(entry + TP2_PIPS * PIP_VALUE, 2)
             tp3 = round(entry + TP3_PIPS * PIP_VALUE, 2)
+            tp4 = round(entry + TP4_PIPS * PIP_VALUE, 2)
         else:
             sl = round(entry + SL_PIPS * PIP_VALUE, 2)
             tp1 = round(entry - TP1_PIPS * PIP_VALUE, 2)
             tp2 = round(entry - TP2_PIPS * PIP_VALUE, 2)
             tp3 = round(entry - TP3_PIPS * PIP_VALUE, 2)
-        user_msg_id, channel_msg_id = send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, strength=strength)
+            tp4 = round(entry - TP4_PIPS * PIP_VALUE, 2)
+        user_msg_id, channel_msg_id = send_signal_message(direction, entry, sl, tp1, tp2, tp3, tp4, now, tf=TIMEFRAME, strength=strength)
         with signal_lock:
             active_signals["main"] = {
                 "direction": direction,
@@ -364,8 +403,10 @@ def analyze_and_send():
                 "tp1": tp1,
                 "tp2": tp2,
                 "tp3": tp3,
+                "tp4": tp4,
                 "tp1_sent": False,
                 "tp2_sent": False,
+                "tp3_sent": False,
                 "open_time": now,
                 "source": "1m",
                 "user_msg_id": user_msg_id,
@@ -379,7 +420,7 @@ def analyze_and_send():
         analyze_lock.release()
 
 # ==========================================
-# ۷. گزارشات سیگنال (فرمت جدید)
+# ۷. گزارشات سیگنال (فرمت جدید با TP4)
 # ==========================================
 def build_signal_report(period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
@@ -414,7 +455,8 @@ def build_signal_report(period):
     tp1_count = sum(1 for s in filtered if s["result"] == "TP1")
     tp2_count = sum(1 for s in filtered if s["result"] == "TP2")
     tp3_count = sum(1 for s in filtered if s["result"] == "TP3")
-    wins = tp1_count + tp2_count + tp3_count
+    tp4_count = sum(1 for s in filtered if s["result"] == "TP4")
+    wins = tp1_count + tp2_count + tp3_count + tp4_count
     losses = sl_count
     win_rate = (wins / total * 100) if total > 0 else 0
 
@@ -425,6 +467,7 @@ def build_signal_report(period):
         f"Tp 1 : {tp1_count}\n\n"
         f"Tp 2 : {tp2_count}\n\n"
         f"Tp 3 : {tp3_count}\n\n"
+        f"Tp 4 : {tp4_count}\n\n"
         f"Sl : {sl_count}\n\n"
         f"وین ریت : {win_rate:.2f}"
     )
@@ -527,5 +570,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (No Guaranteed Signal + Structure Break + RSI + VWAP)... 🚀")
+    print("Gold Bot is running (Structure Break + RSI + VWAP + ATR Filter + 4 TPs)... 🚀")
     run_server()
