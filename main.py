@@ -24,28 +24,23 @@ PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onre
 TIMEFRAME = "1m"
 CHECK_INTERVAL_MINUTES = 1
 
-SIGNAL_COOLDOWN_SECONDS = 300      # ۵ دقیقه هم‌جهت
-OPPOSITE_COOLDOWN_SECONDS = 900    # ۱۵ دقیقه مخالف
+SIGNAL_COOLDOWN_SECONDS = 300
+OPPOSITE_COOLDOWN_SECONDS = 900
 
 SIGNAL_START_HOUR = 9
 SIGNAL_END_HOUR = 21
 
-# استراتژی جدید: شکست ساختار + واگرایی RSI + VWAP + حجم
-STRUCTURE_LOOKBACK = 20      # تعداد کندل برای تشخیص سقف/کف
+STRUCTURE_LOOKBACK = 20
 RSI_PERIOD = 14
-RSI_DIVERGENCE_LOOKBACK = 30  # تعداد کندل برای بررسی واگرایی
-VOLUME_MULTIPLIER = 2.0       # حجم باید ۲ برابر میانگین باشه
-VWAP_PERIOD = 20              # دوره VWAP
+RSI_DIVERGENCE_LOOKBACK = 30
+VOLUME_MULTIPLIER = 2.0
+VWAP_PERIOD = 20
 
 PIP_VALUE = 0.1
 SL_PIPS = 30
 TP1_PIPS = 30
 TP2_PIPS = 60
 TP3_PIPS = 90
-
-GUARANTEED_SL_PIPS = 50
-GUARANTEED_TP1_PIPS = 50
-GUARANTEED_TP2_PIPS = 100
 
 MONITOR_INTERVAL_SECONDS = 5
 
@@ -96,7 +91,6 @@ def calculate_vwap(df, period=VWAP_PERIOD):
 # ۳. تشخیص شکست ساختار و واگرایی
 # ==========================================
 def detect_structure_break(df):
-    """تشخیص شکست سقف یا کف ۲۰ کندل اخیر با حجم بالا"""
     if len(df) < STRUCTURE_LOOKBACK + 5:
         return None
     recent = df.iloc[-STRUCTURE_LOOKBACK-1:-1]
@@ -112,17 +106,13 @@ def detect_structure_break(df):
     return None
 
 def detect_rsi_divergence(df, rsi_series, direction):
-    """تشخیص واگرایی RSI"""
     if len(df) < RSI_DIVERGENCE_LOOKBACK + 5:
         return False
-    # پیدا کردن دو کف/سقف اخیر در قیمت
     recent = df.iloc[-RSI_DIVERGENCE_LOOKBACK:]
     recent_rsi = rsi_series.iloc[-RSI_DIVERGENCE_LOOKBACK:]
     if direction == "BUY":
-        # واگرایی صعودی: قیمت کف پایین‌تر، RSI کف بالاتر
         min_price_idx = recent["low"].idxmin()
         rsi_at_min = recent_rsi.loc[min_price_idx]
-        # کف قبلی
         prior = recent[recent.index < min_price_idx]
         if len(prior) < 5:
             return False
@@ -130,7 +120,6 @@ def detect_rsi_divergence(df, rsi_series, direction):
         rsi_at_prior_min = recent_rsi.loc[prior_min_idx]
         return recent.loc[min_price_idx, "low"] < prior.loc[prior_min_idx, "low"] and rsi_at_min > rsi_at_prior_min
     else:
-        # واگرایی نزولی: قیمت سقف بالاتر، RSI سقف پایین‌تر
         max_price_idx = recent["high"].idxmax()
         rsi_at_max = recent_rsi.loc[max_price_idx]
         prior = recent[recent.index < max_price_idx]
@@ -140,11 +129,7 @@ def detect_rsi_divergence(df, rsi_series, direction):
         rsi_at_prior_max = recent_rsi.loc[prior_max_idx]
         return recent.loc[max_price_idx, "high"] > prior.loc[prior_max_idx, "high"] and rsi_at_max < rsi_at_prior_max
 
-def check_strategy(df, strength_required=None):
-    """
-    بررسی کامل استراتژی.
-    خروجی: (direction, strength) یا (None, None)
-    """
+def check_strategy(df):
     if len(df) < 60:
         return None, None
     rsi_series = calculate_rsi(df)
@@ -152,13 +137,9 @@ def check_strategy(df, strength_required=None):
     last_rsi = float(rsi_series.iloc[-1])
     last_vwap = float(vwap_series.iloc[-1])
     last_close = float(df["close"].iloc[-1])
-
-    # ۱. شکست ساختار
     breakout_dir = detect_structure_break(df)
     if breakout_dir is None:
         return None, None
-
-    # ۲. واگرایی RSI یا اشباع
     if breakout_dir == "BUY":
         rsi_divergence = detect_rsi_divergence(df, rsi_series, "BUY")
         rsi_oversold = last_rsi < 30 or (last_rsi > 30 and rsi_series.iloc[-2] < 30)
@@ -169,11 +150,8 @@ def check_strategy(df, strength_required=None):
         rsi_overbought = last_rsi > 70 or (last_rsi < 70 and rsi_series.iloc[-2] > 70)
         rsi_ok = rsi_divergence or rsi_overbought
         vwap_ok = last_close < last_vwap
-
     if not (rsi_ok and vwap_ok):
         return None, None
-
-    # تعیین قدرت
     strength = "متوسط"
     if rsi_divergence:
         strength = "قوی"
@@ -401,157 +379,7 @@ def analyze_and_send():
         analyze_lock.release()
 
 # ==========================================
-# ۷. سیگنال ۱ دقیقه‌ای (دستی)
-# ==========================================
-def analyze_1m_and_send():
-    try:
-        now = pd.Timestamp.now(tz="Asia/Tehran")
-        df = get_xauusd_ohlc(interval="1m", limit=200)
-        if df is None or len(df) < 60:
-            bot.send_message(MY_CHAT_ID, "داده کافی وجود ندارد.")
-            return
-        direction, strength = check_strategy(df)
-        if direction is None:
-            bot.send_message(MY_CHAT_ID, "🔍 در حال حاضر سیگنالی وجود ندارد.")
-            return
-        entry = round(float(df["close"].iloc[-1]), 2)
-        if direction == "BUY":
-            sl = round(entry - SL_PIPS * PIP_VALUE, 2)
-            tp1 = round(entry + TP1_PIPS * PIP_VALUE, 2)
-            tp2 = round(entry + TP2_PIPS * PIP_VALUE, 2)
-            tp3 = round(entry + TP3_PIPS * PIP_VALUE, 2)
-        else:
-            sl = round(entry + SL_PIPS * PIP_VALUE, 2)
-            tp1 = round(entry - TP1_PIPS * PIP_VALUE, 2)
-            tp2 = round(entry - TP2_PIPS * PIP_VALUE, 2)
-            tp3 = round(entry - TP3_PIPS * PIP_VALUE, 2)
-        user_msg_id, channel_msg_id = send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf="1m", strength=strength)
-        with signal_lock:
-            active_signals["manual"] = {
-                "direction": direction,
-                "entry": entry,
-                "sl": sl,
-                "tp1": tp1,
-                "tp2": tp2,
-                "tp3": tp3,
-                "tp1_sent": False,
-                "tp2_sent": False,
-                "open_time": now,
-                "source": "1m",
-                "user_msg_id": user_msg_id,
-                "channel_msg_id": channel_msg_id
-            }
-    except Exception as e:
-        print(f"خطا در سیگنال ۱ دقیقه: {e}")
-
-# ==========================================
-# ۸. سیگنال تضمینی
-# ==========================================
-def analyze_guaranteed_and_send(message):
-    try:
-        now = pd.Timestamp.now(tz="Asia/Tehran")
-        df = get_xauusd_ohlc(interval="1m", limit=200)
-        if df is None or len(df) < 60:
-            bot.reply_to(message, "داده کافی وجود ندارد.")
-            return
-        direction, strength = check_strategy(df)
-        if direction is None or strength != "قوی":
-            bot.reply_to(
-                message,
-                "😉 رفیق جان\n"
-                "تأییدیه‌های لازم برای ارسال سیگنال وجود نداره\n"
-                "هر موقع شرایط اوکی بود، برات می‌فرستم"
-            )
-            return
-        entry = round(float(df["close"].iloc[-1]), 2)
-        if direction == "BUY":
-            sl = round(entry - GUARANTEED_SL_PIPS * PIP_VALUE, 2)
-            tp1 = round(entry + GUARANTEED_TP1_PIPS * PIP_VALUE, 2)
-            tp2 = round(entry + GUARANTEED_TP2_PIPS * PIP_VALUE, 2)
-        else:
-            sl = round(entry + GUARANTEED_SL_PIPS * PIP_VALUE, 2)
-            tp1 = round(entry - GUARANTEED_TP1_PIPS * PIP_VALUE, 2)
-            tp2 = round(entry - GUARANTEED_TP2_PIPS * PIP_VALUE, 2)
-        direction_fa = "خرید (Buy)" if direction == "BUY" else "فروش (Sell)"
-        emoji = "🟢" if direction == "BUY" else "🔴"
-        text = (
-            f"{emoji} سیگنال تضمینی {direction_fa}\n\n"
-            f"نماد: XAUUSD (طلا)\n"
-            f"قدرت سیگنال: 🔵 قوی\n"
-            f"⚪ قیمت ورود: {entry:.2f}\n\n"
-            f"🔴 SL: {sl:.2f}\n\n"
-            f"🟢 TP1: {tp1:.2f}\n\n"
-            f"🟢 TP2: {tp2:.2f}\n\n"
-            f"زمان: {now.strftime('%Y-%m-%d %H:%M')} (ایران)"
-        )
-        user_msg_id, channel_msg_id = send_signal_and_get_id(text)
-        with signal_lock:
-            active_signals["guaranteed"] = {
-                "direction": direction,
-                "entry": entry,
-                "sl": sl,
-                "tp1": tp1,
-                "tp2": tp2,
-                "tp3": 0,
-                "tp1_sent": False,
-                "tp2_sent": False,
-                "open_time": now,
-                "source": "guaranteed",
-                "user_msg_id": user_msg_id,
-                "channel_msg_id": channel_msg_id
-            }
-    except Exception as e:
-        print(f"خطا در سیگنال تضمینی: {e}")
-        try:
-            bot.reply_to(message, f"خطا در سیگنال تضمینی: {e}")
-        except Exception:
-            pass
-
-# ==========================================
-# ۹. تحلیل بازار
-# ==========================================
-def send_market_analysis(message):
-    try:
-        df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
-        if df is None or len(df) < 60:
-            bot.reply_to(message, "داده کافی وجود ندارد.")
-            return
-        rsi_series = calculate_rsi(df)
-        vwap_series = calculate_vwap(df)
-        last_rsi = float(rsi_series.iloc[-1])
-        last_vwap = float(vwap_series.iloc[-1])
-        last_close = float(df["close"].iloc[-1])
-        recent = df.iloc[-50:]
-        support = float(recent["low"].min())
-        resistance = float(recent["high"].max())
-        avg_volume = df["volume"].iloc[-20:].mean()
-        last_volume = float(df["volume"].iloc[-1])
-        volume_ratio = last_volume / avg_volume if avg_volume > 0 else 0
-        if last_close > resistance:
-            trend = "شکست سقف (صعودی)"
-        elif last_close < support:
-            trend = "شکست کف (نزولی)"
-        elif last_close > last_vwap:
-            trend = "بالای VWAP (تمایل صعودی)"
-        else:
-            trend = "زیر VWAP (تمایل نزولی)"
-        text = (
-            f"📊 تحلیل جامع بازار طلا\n\n"
-            f"💰 قیمت فعلی: {last_close:.2f}\n"
-            f"📈 وضعیت: {trend}\n"
-            f"💪 RSI: {last_rsi:.1f}\n"
-            f"⚖️ VWAP: {last_vwap:.2f}\n"
-            f"📊 حجم فعلی: {volume_ratio:.2f}x میانگین\n"
-            f"🛡 حمایت: {support:.2f}\n"
-            f"⚔️ مقاومت: {resistance:.2f}\n\n"
-            f"🕐 زمان: {pd.Timestamp.now(tz='Asia/Tehran').strftime('%Y-%m-%d %H:%M')}"
-        )
-        bot.reply_to(message, text)
-    except Exception as e:
-        bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
-
-# ==========================================
-# ۱۰. گزارشات سیگنال (فرمت جدید)
+# ۷. گزارشات سیگنال (فرمت جدید)
 # ==========================================
 def build_signal_report(period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
@@ -603,15 +431,12 @@ def build_signal_report(period):
     return text
 
 # ==========================================
-# ۱۱. منوی اصلی
+# ۸. منوی اصلی (فقط دکمه گزارشات)
 # ==========================================
 def main_reply_keyboard():
-    keyboard = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    btn1 = telebot.types.KeyboardButton("📊 تحلیل بازار")
-    btn2 = telebot.types.KeyboardButton("📈 گزارشات سیگنال‌ها")
-    btn3 = telebot.types.KeyboardButton("⚡ سیگنال ۱ دقیقه")
-    btn4 = telebot.types.KeyboardButton("🎯 سیگنال تضمینی")
-    keyboard.add(btn1, btn2, btn3, btn4)
+    keyboard = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=1)
+    btn1 = telebot.types.KeyboardButton("📈 گزارشات سیگنال‌ها")
+    keyboard.add(btn1)
     return keyboard
 
 @bot.message_handler(commands=["start", "help"])
@@ -623,10 +448,6 @@ def send_welcome(message):
     )
     bot.reply_to(message, welcome_text, reply_markup=main_reply_keyboard())
 
-@bot.message_handler(func=lambda msg: msg.text == "📊 تحلیل بازار")
-def handle_analysis(message):
-    send_market_analysis(message)
-
 @bot.message_handler(func=lambda msg: msg.text == "📈 گزارشات سیگنال‌ها")
 def handle_reports_menu(message):
     keyboard = telebot.types.InlineKeyboardMarkup(row_width=2)
@@ -634,14 +455,6 @@ def handle_reports_menu(message):
     btn_weekly = telebot.types.InlineKeyboardButton("🗓 گزارش هفتگی", callback_data="rep_weekly")
     keyboard.add(btn_daily, btn_weekly)
     bot.reply_to(message, "نوع گزارش را انتخاب کن:", reply_markup=keyboard)
-
-@bot.message_handler(func=lambda msg: msg.text == "⚡ سیگنال ۱ دقیقه")
-def handle_signal_1m(message):
-    analyze_1m_and_send()
-
-@bot.message_handler(func=lambda msg: msg.text == "🎯 سیگنال تضمینی")
-def handle_guaranteed(message):
-    analyze_guaranteed_and_send(message)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("rep_"))
 def handle_report_callback(call):
@@ -662,7 +475,7 @@ def handle_report_callback(call):
             pass
 
 # ==========================================
-# ۱۲. زمان‌بند و وب‌سرور
+# ۹. زمان‌بند و وب‌سرور
 # ==========================================
 def run_scheduler():
     schedule.every(CHECK_INTERVAL_MINUTES).minutes.do(analyze_and_send)
@@ -702,7 +515,7 @@ def run_server():
     server.serve_forever()
 
 # ==========================================
-# ۱۳. اجرا
+# ۱۰. اجرا
 # ==========================================
 if __name__ == "__main__":
     try:
@@ -714,5 +527,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (Structure Break + RSI Divergence + VWAP + Volume)... 🚀")
+    print("Gold Bot is running (No Guaranteed Signal + Structure Break + RSI + VWAP)... 🚀")
     run_server()
