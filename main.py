@@ -21,20 +21,21 @@ MY_CHAT_ID = os.getenv("MY_CHAT_ID", "7232581146")
 CHANNEL_ID = os.getenv("CHANNEL_ID", "-1005638078036")
 PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onrender.com")
 
-TIMEFRAME = "5m"
-CHECK_INTERVAL_MINUTES = 5
+TIMEFRAME = "1m"
+CHECK_INTERVAL_MINUTES = 1
 
-# کول‌داون‌های جدید (آسون‌تر)
-SIGNAL_COOLDOWN_SECONDS = 300      # ۵ دقیقه
-OPPOSITE_COOLDOWN_SECONDS = 900    # ۱۵ دقیقه
+SIGNAL_COOLDOWN_SECONDS = 300      # ۵ دقیقه هم‌جهت
+OPPOSITE_COOLDOWN_SECONDS = 900    # ۱۵ دقیقه مخالف
 
-SIGNAL_5M_START_HOUR = 9
-SIGNAL_5M_END_HOUR = 21
+SIGNAL_START_HOUR = 9
+SIGNAL_END_HOUR = 21
 
-# استراتژی آسون‌تر (Heikin + Bollinger + ADX)
-BAND_PROXIMITY = 8.0
-ADX_PERIOD = 14
-ADX_THRESHOLD = 15
+# استراتژی جدید: شکست ساختار + واگرایی RSI + VWAP + حجم
+STRUCTURE_LOOKBACK = 20      # تعداد کندل برای تشخیص سقف/کف
+RSI_PERIOD = 14
+RSI_DIVERGENCE_LOOKBACK = 30  # تعداد کندل برای بررسی واگرایی
+VOLUME_MULTIPLIER = 2.0       # حجم باید ۲ برابر میانگین باشه
+VWAP_PERIOD = 20              # دوره VWAP
 
 PIP_VALUE = 0.1
 SL_PIPS = 30
@@ -79,48 +80,107 @@ def get_live_price():
         print(f"خطا در دریافت قیمت لحظه‌ای: {e}")
     return None
 
-def calculate_heikin_ashi(df):
-    ha_close = (df["open"] + df["high"] + df["low"] + df["close"]) / 4
-    ha_open = np.zeros(len(df))
-    ha_open[0] = (df["open"].iloc[0] + df["close"].iloc[0]) / 2
-    for i in range(1, len(df)):
-        ha_open[i] = (ha_open[i-1] + ha_close.iloc[i-1]) / 2
-    ha_open = pd.Series(ha_open, index=df.index)
-    ha_high = pd.concat([df["high"], ha_open, ha_close], axis=1).max(axis=1)
-    ha_low = pd.concat([df["low"], ha_open, ha_close], axis=1).min(axis=1)
-    return pd.DataFrame({
-        "HA_Open": ha_open, "HA_High": ha_high,
-        "HA_Low": ha_low, "HA_Close": ha_close
-    })
+def calculate_rsi(df, period=RSI_PERIOD):
+    delta = df["close"].diff()
+    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
+    rs = gain / loss
+    return 100 - (100 / (1 + rs))
 
-def calculate_bollinger(df, period=20, std=2.0):
-    sma = df["close"].rolling(window=period).mean()
-    rolling_std = df["close"].rolling(window=period).std()
-    upper = sma + (rolling_std * std)
-    lower = sma - (rolling_std * std)
-    return pd.DataFrame({"BB_Upper": upper, "BB_Lower": lower, "BB_Mid": sma})
-
-def calculate_adx(df, period=ADX_PERIOD):
-    high = df["high"]
-    low = df["low"]
-    close = df["close"]
-    plus_dm = high.diff()
-    minus_dm = -low.diff()
-    plus_dm = plus_dm.where((plus_dm > minus_dm) & (plus_dm > 0), 0.0)
-    minus_dm = minus_dm.where((minus_dm > plus_dm) & (minus_dm > 0), 0.0)
-    tr1 = high - low
-    tr2 = (high - close.shift()).abs()
-    tr3 = (low - close.shift()).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    atr = tr.rolling(window=period).mean()
-    plus_di = 100 * (plus_dm.rolling(window=period).mean() / atr)
-    minus_di = 100 * (minus_dm.rolling(window=period).mean() / atr)
-    dx = 100 * ((plus_di - minus_di).abs() / (plus_di + minus_di))
-    adx = dx.rolling(window=period).mean()
-    return adx
+def calculate_vwap(df, period=VWAP_PERIOD):
+    typical_price = (df["high"] + df["low"] + df["close"]) / 3
+    vwap = (typical_price * df["volume"]).rolling(window=period).sum() / df["volume"].rolling(window=period).sum()
+    return vwap
 
 # ==========================================
-# ۳. وضعیت‌ها و پیام‌ها
+# ۳. تشخیص شکست ساختار و واگرایی
+# ==========================================
+def detect_structure_break(df):
+    """تشخیص شکست سقف یا کف ۲۰ کندل اخیر با حجم بالا"""
+    if len(df) < STRUCTURE_LOOKBACK + 5:
+        return None
+    recent = df.iloc[-STRUCTURE_LOOKBACK-1:-1]
+    last = df.iloc[-1]
+    resistance = recent["high"].max()
+    support = recent["low"].min()
+    avg_volume = df["volume"].iloc[-STRUCTURE_LOOKBACK-1:-1].mean()
+    volume_ok = last["volume"] >= avg_volume * VOLUME_MULTIPLIER
+    if last["close"] > resistance and volume_ok:
+        return "BUY"
+    if last["close"] < support and volume_ok:
+        return "SELL"
+    return None
+
+def detect_rsi_divergence(df, rsi_series, direction):
+    """تشخیص واگرایی RSI"""
+    if len(df) < RSI_DIVERGENCE_LOOKBACK + 5:
+        return False
+    # پیدا کردن دو کف/سقف اخیر در قیمت
+    recent = df.iloc[-RSI_DIVERGENCE_LOOKBACK:]
+    recent_rsi = rsi_series.iloc[-RSI_DIVERGENCE_LOOKBACK:]
+    if direction == "BUY":
+        # واگرایی صعودی: قیمت کف پایین‌تر، RSI کف بالاتر
+        min_price_idx = recent["low"].idxmin()
+        rsi_at_min = recent_rsi.loc[min_price_idx]
+        # کف قبلی
+        prior = recent[recent.index < min_price_idx]
+        if len(prior) < 5:
+            return False
+        prior_min_idx = prior["low"].idxmin()
+        rsi_at_prior_min = recent_rsi.loc[prior_min_idx]
+        return recent.loc[min_price_idx, "low"] < prior.loc[prior_min_idx, "low"] and rsi_at_min > rsi_at_prior_min
+    else:
+        # واگرایی نزولی: قیمت سقف بالاتر، RSI سقف پایین‌تر
+        max_price_idx = recent["high"].idxmax()
+        rsi_at_max = recent_rsi.loc[max_price_idx]
+        prior = recent[recent.index < max_price_idx]
+        if len(prior) < 5:
+            return False
+        prior_max_idx = prior["high"].idxmax()
+        rsi_at_prior_max = recent_rsi.loc[prior_max_idx]
+        return recent.loc[max_price_idx, "high"] > prior.loc[prior_max_idx, "high"] and rsi_at_max < rsi_at_prior_max
+
+def check_strategy(df, strength_required=None):
+    """
+    بررسی کامل استراتژی.
+    خروجی: (direction, strength) یا (None, None)
+    """
+    if len(df) < 60:
+        return None, None
+    rsi_series = calculate_rsi(df)
+    vwap_series = calculate_vwap(df)
+    last_rsi = float(rsi_series.iloc[-1])
+    last_vwap = float(vwap_series.iloc[-1])
+    last_close = float(df["close"].iloc[-1])
+
+    # ۱. شکست ساختار
+    breakout_dir = detect_structure_break(df)
+    if breakout_dir is None:
+        return None, None
+
+    # ۲. واگرایی RSI یا اشباع
+    if breakout_dir == "BUY":
+        rsi_divergence = detect_rsi_divergence(df, rsi_series, "BUY")
+        rsi_oversold = last_rsi < 30 or (last_rsi > 30 and rsi_series.iloc[-2] < 30)
+        rsi_ok = rsi_divergence or rsi_oversold
+        vwap_ok = last_close > last_vwap
+    else:
+        rsi_divergence = detect_rsi_divergence(df, rsi_series, "SELL")
+        rsi_overbought = last_rsi > 70 or (last_rsi < 70 and rsi_series.iloc[-2] > 70)
+        rsi_ok = rsi_divergence or rsi_overbought
+        vwap_ok = last_close < last_vwap
+
+    if not (rsi_ok and vwap_ok):
+        return None, None
+
+    # تعیین قدرت
+    strength = "متوسط"
+    if rsi_divergence:
+        strength = "قوی"
+    return breakout_dir, strength
+
+# ==========================================
+# ۴. وضعیت‌ها و پیام‌ها
 # ==========================================
 last_signal_direction = None
 last_signal_time = None
@@ -138,7 +198,7 @@ def record_signal_result(sig, result):
         "tp2": sig["tp2"],
         "tp3": sig.get("tp3", 0),
         "result": result,
-        "source": sig.get("source", "5m")
+        "source": sig.get("source", "1m")
     })
 
 def send_signal_and_get_id(text):
@@ -214,7 +274,7 @@ def send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, 
     return send_signal_and_get_id(text)
 
 # ==========================================
-# ۴. مانیتور زنده TP/SL (منطق جدید)
+# ۵. مانیتور زنده TP/SL
 # ==========================================
 def live_monitor_loop():
     while True:
@@ -251,9 +311,7 @@ def live_monitor_loop():
                     elif price <= tp1 and not sig.get("tp1_sent", False):
                         hit = "TP1"
                 if hit == "SL":
-                    # اگه قبلش TP1/TP2 خورده بود، سیگنال کنسل و پیام SL نمی‌ره
                     if sig.get("tp1_sent", False) or sig.get("tp2_sent", False):
-                        # ثبت به عنوان آخرین TPی که خورده (برد)
                         if sig.get("tp2_sent", False):
                             record_signal_result(sig, "TP2")
                         else:
@@ -281,7 +339,7 @@ def live_monitor_loop():
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۵. تحلیل ۵ دقیقه‌ای (آسون‌تر)
+# ۶. تحلیل اصلی (تایم‌فریم ۱ دقیقه)
 # ==========================================
 def analyze_and_send():
     global last_signal_direction, last_signal_time
@@ -289,51 +347,26 @@ def analyze_and_send():
         return
     try:
         now = pd.Timestamp.now(tz="Asia/Tehran")
-        if not (SIGNAL_5M_START_HOUR <= now.hour < SIGNAL_5M_END_HOUR):
-            print(f"خارج از بازه سیگنال ۵ دقیقه ({now.strftime('%H:%M')})")
+        if not (SIGNAL_START_HOUR <= now.hour < SIGNAL_END_HOUR):
+            print(f"خارج از بازه سیگنال ({now.strftime('%H:%M')})")
             return
         df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
-        if df is None or len(df) < 50:
-            return
-        ha = calculate_heikin_ashi(df)
-        bb = calculate_bollinger(df)
-        adx_series = calculate_adx(df)
-        last_bb = bb.iloc[-1]
-        last_adx = float(adx_series.iloc[-1]) if not pd.isna(adx_series.iloc[-1]) else 0
-        if pd.isna(last_bb["BB_Lower"]) or pd.isna(last_bb["BB_Upper"]):
+        if df is None or len(df) < 60:
             return
         with signal_lock:
-            if "5m" in active_signals:
+            if "main" in active_signals:
                 return
-        if last_adx < ADX_THRESHOLD:
-            print(f"ADX پایین ({last_adx:.1f}) - بازار رنج، سیگنال صادر نمی‌شود.")
+        direction, strength = check_strategy(df)
+        if direction is None:
+            print(f"بررسی {now.strftime('%H:%M')} - سیگنالی نیست.")
             return
-        last_ha = ha.iloc[-1]
-        last_close = float(df["close"].iloc[-1])
-        ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
-        ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
-        near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
-        near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
-        # شرط ساده: فقط کندل فعلی هم‌جهت + نزدیکی به باند
-        buy_signal = ha_bullish and near_lower
-        sell_signal = ha_bearish and near_upper
-        if not buy_signal and not sell_signal:
-            print(f"بررسی {now.strftime('%H:%M')} - سیگنالی نیست (ADX={last_adx:.1f}).")
-            return
-        direction = "BUY" if buy_signal else "SELL"
-        if last_adx >= 30:
-            strength = "قوی"
-        elif last_adx >= 25:
-            strength = "متوسط"
-        else:
-            strength = "ضعیف"
         if last_signal_time is not None:
             elapsed = (now - last_signal_time).total_seconds()
             if elapsed < SIGNAL_COOLDOWN_SECONDS:
                 return
             if direction != last_signal_direction and elapsed < OPPOSITE_COOLDOWN_SECONDS:
                 return
-        entry = round(last_close, 2)
+        entry = round(float(df["close"].iloc[-1]), 2)
         if direction == "BUY":
             sl = round(entry - SL_PIPS * PIP_VALUE, 2)
             tp1 = round(entry + TP1_PIPS * PIP_VALUE, 2)
@@ -346,7 +379,7 @@ def analyze_and_send():
             tp3 = round(entry - TP3_PIPS * PIP_VALUE, 2)
         user_msg_id, channel_msg_id = send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf=TIMEFRAME, strength=strength)
         with signal_lock:
-            active_signals["5m"] = {
+            active_signals["main"] = {
                 "direction": direction,
                 "entry": entry,
                 "sl": sl,
@@ -356,55 +389,32 @@ def analyze_and_send():
                 "tp1_sent": False,
                 "tp2_sent": False,
                 "open_time": now,
-                "source": "5m",
+                "source": "1m",
                 "user_msg_id": user_msg_id,
                 "channel_msg_id": channel_msg_id
             }
         last_signal_direction = direction
         last_signal_time = now
     except Exception as e:
-        print(f"خطا در تحلیل ۵ دقیقه: {e}")
+        print(f"خطا در تحلیل: {e}")
     finally:
         analyze_lock.release()
 
 # ==========================================
-# ۶. سیگنال ۱ دقیقه‌ای
+# ۷. سیگنال ۱ دقیقه‌ای (دستی)
 # ==========================================
 def analyze_1m_and_send():
     try:
         now = pd.Timestamp.now(tz="Asia/Tehran")
         df = get_xauusd_ohlc(interval="1m", limit=200)
-        if df is None or len(df) < 50:
-            bot.send_message(MY_CHAT_ID, "داده کافی برای تایم‌فریم ۱ دقیقه وجود ندارد.")
+        if df is None or len(df) < 60:
+            bot.send_message(MY_CHAT_ID, "داده کافی وجود ندارد.")
             return
-        ha = calculate_heikin_ashi(df)
-        bb = calculate_bollinger(df)
-        adx_series = calculate_adx(df)
-        last_bb = bb.iloc[-1]
-        last_adx = float(adx_series.iloc[-1]) if not pd.isna(adx_series.iloc[-1]) else 0
-        last_ha = ha.iloc[-1]
-        last_close = float(df["close"].iloc[-1])
-        ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
-        ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
-        near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
-        near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
-        if ha_bullish and near_lower:
-            direction = "BUY"
-        elif ha_bearish and near_upper:
-            direction = "SELL"
-        elif ha_bullish:
-            direction = "BUY"
-        elif ha_bearish:
-            direction = "SELL"
-        else:
-            direction = "BUY"
-        if last_adx >= 30:
-            strength = "قوی"
-        elif last_adx >= 25:
-            strength = "متوسط"
-        else:
-            strength = "ضعیف"
-        entry = round(last_close, 2)
+        direction, strength = check_strategy(df)
+        if direction is None:
+            bot.send_message(MY_CHAT_ID, "🔍 در حال حاضر سیگنالی وجود ندارد.")
+            return
+        entry = round(float(df["close"].iloc[-1]), 2)
         if direction == "BUY":
             sl = round(entry - SL_PIPS * PIP_VALUE, 2)
             tp1 = round(entry + TP1_PIPS * PIP_VALUE, 2)
@@ -417,7 +427,7 @@ def analyze_1m_and_send():
             tp3 = round(entry - TP3_PIPS * PIP_VALUE, 2)
         user_msg_id, channel_msg_id = send_signal_message(direction, entry, sl, tp1, tp2, tp3, now, tf="1m", strength=strength)
         with signal_lock:
-            active_signals["1m"] = {
+            active_signals["manual"] = {
                 "direction": direction,
                 "entry": entry,
                 "sl": sl,
@@ -432,35 +442,20 @@ def analyze_1m_and_send():
                 "channel_msg_id": channel_msg_id
             }
     except Exception as e:
-        print(f"خطا در تحلیل ۱ دقیقه: {e}")
+        print(f"خطا در سیگنال ۱ دقیقه: {e}")
 
 # ==========================================
-# ۷. سیگنال تضمینی
+# ۸. سیگنال تضمینی
 # ==========================================
 def analyze_guaranteed_and_send(message):
     try:
         now = pd.Timestamp.now(tz="Asia/Tehran")
-        df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
-        if df is None or len(df) < 50:
-            bot.reply_to(message, "داده کافی برای تحلیل وجود ندارد.")
+        df = get_xauusd_ohlc(interval="1m", limit=200)
+        if df is None or len(df) < 60:
+            bot.reply_to(message, "داده کافی وجود ندارد.")
             return
-        ha = calculate_heikin_ashi(df)
-        bb = calculate_bollinger(df)
-        adx_series = calculate_adx(df)
-        last_bb = bb.iloc[-1]
-        last_adx = float(adx_series.iloc[-1]) if not pd.isna(adx_series.iloc[-1]) else 0
-        last_ha = ha.iloc[-1]
-        prev_ha = ha.iloc[-2]
-        last_close = float(df["close"].iloc[-1])
-        ha_bullish = last_ha["HA_Close"] > last_ha["HA_Open"]
-        ha_bearish = last_ha["HA_Close"] < last_ha["HA_Open"]
-        prev_ha_bearish = prev_ha["HA_Close"] < prev_ha["HA_Open"]
-        prev_ha_bullish = prev_ha["HA_Close"] > prev_ha["HA_Open"]
-        near_lower = last_close <= last_bb["BB_Lower"] + BAND_PROXIMITY
-        near_upper = last_close >= last_bb["BB_Upper"] - BAND_PROXIMITY
-        buy_ok = ha_bullish and prev_ha_bearish and near_lower and last_adx >= 30
-        sell_ok = ha_bearish and prev_ha_bullish and near_upper and last_adx >= 30
-        if not buy_ok and not sell_ok:
+        direction, strength = check_strategy(df)
+        if direction is None or strength != "قوی":
             bot.reply_to(
                 message,
                 "😉 رفیق جان\n"
@@ -468,8 +463,7 @@ def analyze_guaranteed_and_send(message):
                 "هر موقع شرایط اوکی بود، برات می‌فرستم"
             )
             return
-        direction = "BUY" if buy_ok else "SELL"
-        entry = round(last_close, 2)
+        entry = round(float(df["close"].iloc[-1]), 2)
         if direction == "BUY":
             sl = round(entry - GUARANTEED_SL_PIPS * PIP_VALUE, 2)
             tp1 = round(entry + GUARANTEED_TP1_PIPS * PIP_VALUE, 2)
@@ -514,60 +508,42 @@ def analyze_guaranteed_and_send(message):
             pass
 
 # ==========================================
-# ۸. تحلیل بازار
+# ۹. تحلیل بازار
 # ==========================================
 def send_market_analysis(message):
     try:
         df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
-        if df is None or len(df) < 50:
-            bot.reply_to(message, "داده کافی برای تحلیل وجود ندارد.")
+        if df is None or len(df) < 60:
+            bot.reply_to(message, "داده کافی وجود ندارد.")
             return
-        ha = calculate_heikin_ashi(df)
-        bb = calculate_bollinger(df)
-        adx_series = calculate_adx(df)
-        last_bb = bb.iloc[-1]
-        last_ha = ha.iloc[-1]
+        rsi_series = calculate_rsi(df)
+        vwap_series = calculate_vwap(df)
+        last_rsi = float(rsi_series.iloc[-1])
+        last_vwap = float(vwap_series.iloc[-1])
         last_close = float(df["close"].iloc[-1])
-        last_adx = float(adx_series.iloc[-1]) if not pd.isna(adx_series.iloc[-1]) else 0
-        sma20 = df["close"].rolling(20).mean()
-        slope = sma20.iloc[-1] - sma20.iloc[-5]
-        ha_bull = last_ha["HA_Close"] > last_ha["HA_Open"]
-        if last_adx < 20:
-            trend = "رنج / بدون روند مشخص"
-        elif slope > 0 and ha_bull:
-            trend = "صعودی"
-        elif slope < 0 and not ha_bull:
-            trend = "نزولی"
-        else:
-            trend = "رنج / در حال تصمیم‌گیری"
-        if last_adx >= 40:
-            prediction = "روند بسیار قوی؛ احتمال ادامه روند فعلی در ۳-۶ ساعت آینده بالاست."
-        elif last_adx >= 25:
-            prediction = "روند متوسط؛ احتمال ادامه روند با نوسان وجود دارد."
-        else:
-            prediction = "بازار رنج؛ احتمال حرکت دوطرفه یا شکست از سقف/کف."
         recent = df.iloc[-50:]
         support = float(recent["low"].min())
         resistance = float(recent["high"].max())
-        if trend.startswith("رنج"):
-            break_direction = "احتمال شکست از بالا (با توجه به نزدیکی به مقاومت)" if last_close > (support + resistance) / 2 else "احتمال شکست از پایین (با توجه به نزدیکی به حمایت)"
-            reversal = break_direction
+        avg_volume = df["volume"].iloc[-20:].mean()
+        last_volume = float(df["volume"].iloc[-1])
+        volume_ratio = last_volume / avg_volume if avg_volume > 0 else 0
+        if last_close > resistance:
+            trend = "شکست سقف (صعودی)"
+        elif last_close < support:
+            trend = "شکست کف (نزولی)"
+        elif last_close > last_vwap:
+            trend = "بالای VWAP (تمایل صعودی)"
         else:
-            if trend == "صعودی" and last_close >= resistance * 0.998:
-                reversal = "احتمال برگشت نزولی از مقاومت فعلی"
-            elif trend == "نزولی" and last_close <= support * 1.002:
-                reversal = "احتمال برگشت صعودی از حمایت فعلی"
-            else:
-                reversal = "ادامه روند فعلی محتمل‌تر است"
+            trend = "زیر VWAP (تمایل نزولی)"
         text = (
             f"📊 تحلیل جامع بازار طلا\n\n"
             f"💰 قیمت فعلی: {last_close:.2f}\n"
-            f"📈 روند فعلی: {trend}\n"
-            f"💪 قدرت روند (ADX): {last_adx:.1f}\n"
-            f"🔮 پیش‌بینی ۳-۶ ساعت آینده: {prediction}\n"
-            f"🛡 حمایت مهم: {support:.2f}\n"
-            f"⚔️ مقاومت مهم: {resistance:.2f}\n"
-            f"🔄 احتمال برگشت یا شکست: {reversal}\n\n"
+            f"📈 وضعیت: {trend}\n"
+            f"💪 RSI: {last_rsi:.1f}\n"
+            f"⚖️ VWAP: {last_vwap:.2f}\n"
+            f"📊 حجم فعلی: {volume_ratio:.2f}x میانگین\n"
+            f"🛡 حمایت: {support:.2f}\n"
+            f"⚔️ مقاومت: {resistance:.2f}\n\n"
             f"🕐 زمان: {pd.Timestamp.now(tz='Asia/Tehran').strftime('%Y-%m-%d %H:%M')}"
         )
         bot.reply_to(message, text)
@@ -575,7 +551,7 @@ def send_market_analysis(message):
         bot.reply_to(message, f"خطا در تحلیل بازار: {e}")
 
 # ==========================================
-# ۹. گزارشات سیگنال (فرمت جدید)
+# ۱۰. گزارشات سیگنال (فرمت جدید)
 # ==========================================
 def build_signal_report(period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
@@ -585,7 +561,7 @@ def build_signal_report(period):
         start = now.replace(hour=9, minute=0, second=0, microsecond=0)
         end = now.replace(hour=21, minute=0, second=0, microsecond=0)
         label = "روزانه"
-        filtered = [s for s in signal_history if start <= s["time"] < end and s.get("source") == "5m"]
+        filtered = [s for s in signal_history if start <= s["time"] < end]
     elif period == "weekly":
         days_since_monday = now.weekday()
         monday = now - timedelta(days=days_since_monday)
@@ -598,7 +574,7 @@ def build_signal_report(period):
         end = friday.replace(hour=21, minute=0, second=0, microsecond=0)
         start = monday
         label = "هفتگی"
-        filtered = [s for s in signal_history if start <= s["time"] < end and s.get("source") == "5m"]
+        filtered = [s for s in signal_history if start <= s["time"] < end]
     else:
         return "بازه نامعتبر."
 
@@ -627,7 +603,7 @@ def build_signal_report(period):
     return text
 
 # ==========================================
-# ۱۰. منوی اصلی
+# ۱۱. منوی اصلی
 # ==========================================
 def main_reply_keyboard():
     keyboard = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
@@ -686,7 +662,7 @@ def handle_report_callback(call):
             pass
 
 # ==========================================
-# ۱۱. زمان‌بند و وب‌سرور
+# ۱۲. زمان‌بند و وب‌سرور
 # ==========================================
 def run_scheduler():
     schedule.every(CHECK_INTERVAL_MINUTES).minutes.do(analyze_and_send)
@@ -726,7 +702,7 @@ def run_server():
     server.serve_forever()
 
 # ==========================================
-# ۱۲. اجرا
+# ۱۳. اجرا
 # ==========================================
 if __name__ == "__main__":
     try:
@@ -738,5 +714,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (Easy Mode + New Report Format + New Signal Logic)... 🚀")
+    print("Gold Bot is running (Structure Break + RSI Divergence + VWAP + Volume)... 🚀")
     run_server()
