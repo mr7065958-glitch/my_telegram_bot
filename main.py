@@ -24,8 +24,9 @@ PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onre
 TIMEFRAME = "1m"
 CHECK_INTERVAL_MINUTES = 1
 
-SIGNAL_COOLDOWN_SECONDS = 300
-OPPOSITE_COOLDOWN_SECONDS = 900
+# کول‌داون‌های کوتاه‌تر (آسون‌تر)
+SIGNAL_COOLDOWN_SECONDS = 180      # ۳ دقیقه
+OPPOSITE_COOLDOWN_SECONDS = 600    # ۱۰ دقیقه
 
 SIGNAL_START_HOUR = 9
 SIGNAL_END_HOUR = 21
@@ -33,12 +34,12 @@ SIGNAL_END_HOUR = 21
 STRUCTURE_LOOKBACK = 20
 RSI_PERIOD = 14
 RSI_DIVERGENCE_LOOKBACK = 30
-VOLUME_MULTIPLIER = 1.5
+VOLUME_MULTIPLIER = 1.0   # حجم برابر میانگین کافیه
 VWAP_PERIOD = 20
 
 # فیلتر ATR
 ATR_PERIOD = 14
-MIN_ATR_PIPS = 10  # حداقل ۱۰ پیپ (۱ دلار) برای تأیید نوسان
+MIN_ATR_PIPS = 5   # حداقل ۵ پیپ (۰.۵ دلار)
 
 PIP_VALUE = 0.1
 SL_PIPS = 20
@@ -151,7 +152,6 @@ def check_strategy(df):
     last_vwap = float(vwap_series.iloc[-1])
     last_close = float(df["close"].iloc[-1])
     last_atr = float(atr_series.iloc[-1]) if not pd.isna(atr_series.iloc[-1]) else 0
-    # فیلتر ATR: بازار باید نوسان کافی داشته باشه
     if last_atr < MIN_ATR_PIPS * PIP_VALUE:
         print(f"ATR پایین ({last_atr:.2f}) - بازار رنج، سیگنال صادر نمی‌شود.")
         return None, None
@@ -160,13 +160,11 @@ def check_strategy(df):
         return None, None
     if breakout_dir == "BUY":
         rsi_divergence = detect_rsi_divergence(df, rsi_series, "BUY")
-        rsi_oversold = last_rsi < 30 or (last_rsi > 30 and rsi_series.iloc[-2] < 30)
-        rsi_ok = rsi_divergence or rsi_oversold
+        rsi_ok = last_rsi > 50 or rsi_divergence
         vwap_ok = last_close > last_vwap
     else:
         rsi_divergence = detect_rsi_divergence(df, rsi_series, "SELL")
-        rsi_overbought = last_rsi > 70 or (last_rsi < 70 and rsi_series.iloc[-2] > 70)
-        rsi_ok = rsi_divergence or rsi_overbought
+        rsi_ok = last_rsi < 50 or rsi_divergence
         vwap_ok = last_close < last_vwap
     if not (rsi_ok and vwap_ok):
         return None, None
@@ -354,7 +352,7 @@ def live_monitor_loop():
         time.sleep(MONITOR_INTERVAL_SECONDS)
 
 # ==========================================
-# ۶. تحلیل اصلی (تایم‌فریم ۱ دقیقه)
+# ۶. تحلیل اصلی
 # ==========================================
 def analyze_and_send():
     global last_signal_direction, last_signal_time
@@ -420,7 +418,7 @@ def analyze_and_send():
         analyze_lock.release()
 
 # ==========================================
-# ۷. گزارشات سیگنال (فرمت جدید با TP4)
+# ۷. گزارشات سیگنال
 # ==========================================
 def build_signal_report(period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
@@ -474,7 +472,7 @@ def build_signal_report(period):
     return text
 
 # ==========================================
-# ۸. منوی اصلی (فقط دکمه گزارشات)
+# ۸. منوی اصلی
 # ==========================================
 def main_reply_keyboard():
     keyboard = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=1)
@@ -570,5 +568,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (Structure Break + RSI + VWAP + ATR Filter + 4 TPs)... 🚀")
+    print("Gold Bot is running (Easy Mode + 4 TPs + ATR Filter)... 🚀")
     run_server()
