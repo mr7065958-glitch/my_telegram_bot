@@ -24,22 +24,22 @@ PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onre
 TIMEFRAME = "1m"
 CHECK_INTERVAL_MINUTES = 1
 
-# کول‌داون‌های کوتاه‌تر (آسون‌تر)
-SIGNAL_COOLDOWN_SECONDS = 180      # ۳ دقیقه
-OPPOSITE_COOLDOWN_SECONDS = 600    # ۱۰ دقیقه
+# کول‌داون‌های کوتاه‌تر
+SIGNAL_COOLDOWN_SECONDS = 60      # ۱ دقیقه
+OPPOSITE_COOLDOWN_SECONDS = 300    # ۵ دقیقه
 
 SIGNAL_START_HOUR = 9
 SIGNAL_END_HOUR = 21
 
-STRUCTURE_LOOKBACK = 20
+STRUCTURE_LOOKBACK = 10      # کاهش از ۲۰ به ۱۰
 RSI_PERIOD = 14
 RSI_DIVERGENCE_LOOKBACK = 30
-VOLUME_MULTIPLIER = 1.0   # حجم برابر میانگین کافیه
+VOLUME_MULTIPLIER = 0.8      # کاهش از ۱.۰ به ۰.۸
 VWAP_PERIOD = 20
 
 # فیلتر ATR
 ATR_PERIOD = 14
-MIN_ATR_PIPS = 5   # حداقل ۵ پیپ (۰.۵ دلار)
+MIN_ATR_PIPS = 3   # کاهش از ۵ به ۳
 
 PIP_VALUE = 0.1
 SL_PIPS = 20
@@ -47,6 +47,8 @@ TP1_PIPS = 20
 TP2_PIPS = 40
 TP3_PIPS = 60
 TP4_PIPS = 80
+
+MAX_ACTIVE_SIGNALS = 2   # حداکثر ۲ سیگنال همزمان
 
 MONITOR_INTERVAL_SECONDS = 5
 
@@ -143,7 +145,7 @@ def detect_rsi_divergence(df, rsi_series, direction):
         return recent.loc[max_price_idx, "high"] > prior.loc[prior_max_idx, "high"] and rsi_at_max < rsi_at_prior_max
 
 def check_strategy(df):
-    if len(df) < 60:
+    if len(df) < 30:
         return None, None
     rsi_series = calculate_rsi(df)
     vwap_series = calculate_vwap(df)
@@ -153,18 +155,18 @@ def check_strategy(df):
     last_close = float(df["close"].iloc[-1])
     last_atr = float(atr_series.iloc[-1]) if not pd.isna(atr_series.iloc[-1]) else 0
     if last_atr < MIN_ATR_PIPS * PIP_VALUE:
-        print(f"ATR پایین ({last_atr:.2f}) - بازار رنج، سیگنال صادر نمی‌شود.")
+        print(f"ATR پایین ({last_atr:.2f}) - بازار رنج.")
         return None, None
     breakout_dir = detect_structure_break(df)
     if breakout_dir is None:
         return None, None
     if breakout_dir == "BUY":
         rsi_divergence = detect_rsi_divergence(df, rsi_series, "BUY")
-        rsi_ok = last_rsi > 50 or rsi_divergence
+        rsi_ok = last_rsi > 40 or rsi_divergence
         vwap_ok = last_close > last_vwap
     else:
         rsi_divergence = detect_rsi_divergence(df, rsi_series, "SELL")
-        rsi_ok = last_rsi < 50 or rsi_divergence
+        rsi_ok = last_rsi < 60 or rsi_divergence
         vwap_ok = last_close < last_vwap
     if not (rsi_ok and vwap_ok):
         return None, None
@@ -364,10 +366,10 @@ def analyze_and_send():
             print(f"خارج از بازه سیگنال ({now.strftime('%H:%M')})")
             return
         df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
-        if df is None or len(df) < 60:
+        if df is None or len(df) < 30:
             return
         with signal_lock:
-            if "main" in active_signals:
+            if len(active_signals) >= MAX_ACTIVE_SIGNALS:
                 return
         direction, strength = check_strategy(df)
         if direction is None:
@@ -394,7 +396,8 @@ def analyze_and_send():
             tp4 = round(entry - TP4_PIPS * PIP_VALUE, 2)
         user_msg_id, channel_msg_id = send_signal_message(direction, entry, sl, tp1, tp2, tp3, tp4, now, tf=TIMEFRAME, strength=strength)
         with signal_lock:
-            active_signals["main"] = {
+            sig_key = f"main_{now.strftime('%Y%m%d%H%M%S')}"
+            active_signals[sig_key] = {
                 "direction": direction,
                 "entry": entry,
                 "sl": sl,
@@ -568,5 +571,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (Easy Mode + 4 TPs + ATR Filter)... 🚀")
+    print("Gold Bot is running (2-3 Signals/Hour + 4 TPs + ATR Filter)... 🚀")
     run_server()
