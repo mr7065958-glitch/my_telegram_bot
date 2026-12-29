@@ -24,22 +24,20 @@ PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onre
 TIMEFRAME = "1m"
 CHECK_INTERVAL_MINUTES = 1
 
-# کول‌داون‌های کوتاه‌تر
+# کول‌داون‌های کوتاه
 SIGNAL_COOLDOWN_SECONDS = 60      # ۱ دقیقه
-OPPOSITE_COOLDOWN_SECONDS = 300    # ۵ دقیقه
+OPPOSITE_COOLDOWN_SECONDS = 180   # ۳ دقیقه
 
 SIGNAL_START_HOUR = 9
 SIGNAL_END_HOUR = 21
 
-STRUCTURE_LOOKBACK = 10      # کاهش از ۲۰ به ۱۰
+# شکست ساختار ساده‌تر
+STRUCTURE_LOOKBACK = 5      # سقف/کف ۵ کندل اخیر
 RSI_PERIOD = 14
-RSI_DIVERGENCE_LOOKBACK = 30
-VOLUME_MULTIPLIER = 0.8      # کاهش از ۱.۰ به ۰.۸
-VWAP_PERIOD = 20
 
 # فیلتر ATR
 ATR_PERIOD = 14
-MIN_ATR_PIPS = 3   # کاهش از ۵ به ۳
+MIN_ATR_PIPS = 2   # حداقل ۲ پیپ (۰.۲ دلار)
 
 PIP_VALUE = 0.1
 SL_PIPS = 20
@@ -48,7 +46,7 @@ TP2_PIPS = 40
 TP3_PIPS = 60
 TP4_PIPS = 80
 
-MAX_ACTIVE_SIGNALS = 2   # حداکثر ۲ سیگنال همزمان
+MAX_ACTIVE_SIGNALS = 3
 
 MONITOR_INTERVAL_SECONDS = 5
 
@@ -90,11 +88,6 @@ def calculate_rsi(df, period=RSI_PERIOD):
     rs = gain / loss
     return 100 - (100 / (1 + rs))
 
-def calculate_vwap(df, period=VWAP_PERIOD):
-    typical_price = (df["high"] + df["low"] + df["close"]) / 3
-    vwap = (typical_price * df["volume"]).rolling(window=period).sum() / df["volume"].rolling(window=period).sum()
-    return vwap
-
 def calculate_atr(df, period=ATR_PERIOD):
     high_low = df["high"] - df["low"]
     high_close = np.abs(df["high"] - df["close"].shift())
@@ -103,7 +96,7 @@ def calculate_atr(df, period=ATR_PERIOD):
     return tr.rolling(window=period).mean()
 
 # ==========================================
-# ۳. تشخیص شکست ساختار و واگرایی
+# ۳. تشخیص شکست ساختار
 # ==========================================
 def detect_structure_break(df):
     if len(df) < STRUCTURE_LOOKBACK + 5:
@@ -112,47 +105,18 @@ def detect_structure_break(df):
     last = df.iloc[-1]
     resistance = recent["high"].max()
     support = recent["low"].min()
-    avg_volume = df["volume"].iloc[-STRUCTURE_LOOKBACK-1:-1].mean()
-    volume_ok = last["volume"] >= avg_volume * VOLUME_MULTIPLIER
-    if last["close"] > resistance and volume_ok:
+    if last["close"] > resistance:
         return "BUY"
-    if last["close"] < support and volume_ok:
+    if last["close"] < support:
         return "SELL"
     return None
-
-def detect_rsi_divergence(df, rsi_series, direction):
-    if len(df) < RSI_DIVERGENCE_LOOKBACK + 5:
-        return False
-    recent = df.iloc[-RSI_DIVERGENCE_LOOKBACK:]
-    recent_rsi = rsi_series.iloc[-RSI_DIVERGENCE_LOOKBACK:]
-    if direction == "BUY":
-        min_price_idx = recent["low"].idxmin()
-        rsi_at_min = recent_rsi.loc[min_price_idx]
-        prior = recent[recent.index < min_price_idx]
-        if len(prior) < 5:
-            return False
-        prior_min_idx = prior["low"].idxmin()
-        rsi_at_prior_min = recent_rsi.loc[prior_min_idx]
-        return recent.loc[min_price_idx, "low"] < prior.loc[prior_min_idx, "low"] and rsi_at_min > rsi_at_prior_min
-    else:
-        max_price_idx = recent["high"].idxmax()
-        rsi_at_max = recent_rsi.loc[max_price_idx]
-        prior = recent[recent.index < max_price_idx]
-        if len(prior) < 5:
-            return False
-        prior_max_idx = prior["high"].idxmax()
-        rsi_at_prior_max = recent_rsi.loc[prior_max_idx]
-        return recent.loc[max_price_idx, "high"] > prior.loc[prior_max_idx, "high"] and rsi_at_max < rsi_at_prior_max
 
 def check_strategy(df):
     if len(df) < 30:
         return None, None
     rsi_series = calculate_rsi(df)
-    vwap_series = calculate_vwap(df)
     atr_series = calculate_atr(df)
     last_rsi = float(rsi_series.iloc[-1])
-    last_vwap = float(vwap_series.iloc[-1])
-    last_close = float(df["close"].iloc[-1])
     last_atr = float(atr_series.iloc[-1]) if not pd.isna(atr_series.iloc[-1]) else 0
     if last_atr < MIN_ATR_PIPS * PIP_VALUE:
         print(f"ATR پایین ({last_atr:.2f}) - بازار رنج.")
@@ -161,19 +125,12 @@ def check_strategy(df):
     if breakout_dir is None:
         return None, None
     if breakout_dir == "BUY":
-        rsi_divergence = detect_rsi_divergence(df, rsi_series, "BUY")
-        rsi_ok = last_rsi > 40 or rsi_divergence
-        vwap_ok = last_close > last_vwap
+        rsi_ok = last_rsi > 45
     else:
-        rsi_divergence = detect_rsi_divergence(df, rsi_series, "SELL")
-        rsi_ok = last_rsi < 60 or rsi_divergence
-        vwap_ok = last_close < last_vwap
-    if not (rsi_ok and vwap_ok):
+        rsi_ok = last_rsi < 55
+    if not rsi_ok:
         return None, None
-    strength = "متوسط"
-    if rsi_divergence:
-        strength = "قوی"
-    return breakout_dir, strength
+    return breakout_dir, "متوسط"
 
 # ==========================================
 # ۴. وضعیت‌ها و پیام‌ها
@@ -571,5 +528,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (2-3 Signals/Hour + 4 TPs + ATR Filter)... 🚀")
+    print("Gold Bot is running (1-2 Signals/Hour + 4 TPs + Structure Break)... 🚀")
     run_server()
