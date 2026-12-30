@@ -10,7 +10,6 @@ import telebot.types
 import schedule
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timedelta
-from openai import OpenAI
 
 # ==========================================
 # ۱. تنظیمات
@@ -21,13 +20,6 @@ bot = telebot.TeleBot(TOKEN)
 MY_CHAT_ID = os.getenv("MY_CHAT_ID", "7232581146")
 CHANNEL_ID = os.getenv("CHANNEL_ID", "-1005638078036")
 PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onrender.com")
-
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-groq_client = OpenAI(
-    base_url="https://api.groq.com/openai/v1",
-    api_key=GROQ_API_KEY
-)
-GROQ_MODEL = "openai/gpt-oss-20b"
 
 TIMEFRAME = "5m"
 CHECK_INTERVAL_MINUTES = 5
@@ -529,30 +521,7 @@ def build_signal_report(period):
     return text
 
 # ==========================================
-# ۸. دستیار هوش مصنوعی Groq (با جستجوی وب)
-# ==========================================
-@bot.message_handler(func=lambda msg: msg.text and not msg.text.startswith('/') and msg.text != "📈 گزارشات سیگنال‌ها")
-def handle_ai_chat(message):
-    try:
-        bot.send_chat_action(message.chat.id, 'typing')
-        response = groq_client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
-                {"role": "system", "content": "تو یک دستیار فارسی‌زبان هستی. پاسخ‌هایت باید کوتاه، دقیق و بدون حاشیه باشه. از جدول، بولت‌پوینت، تیتر و اصطلاحات پیچیده استفاده نکن. فقط یه پاراگراف کوتاه (حداکثر ۳-۴ خط) بنویس. اگه ازت درباره اخبار لحظه‌ای پرسیده شد، از قابلیت جستجوی وب استفاده کن."},
-                {"role": "user", "content": message.text}
-            ],
-            tools=[{"type": "browser_search"}],
-            max_tokens=1024,
-            temperature=0.7
-        )
-        reply_text = response.choices[0].message.content
-        bot.reply_to(message, reply_text)
-    except Exception as e:
-        print(f"خطا Groq: {e}")
-        bot.reply_to(message, f"❌ خطا در پردازش: {e}")
-
-# ==========================================
-# ۹. منوی اصلی
+# ۸. منوی اصلی
 # ==========================================
 def main_reply_keyboard():
     keyboard = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=1)
@@ -563,10 +532,8 @@ def main_reply_keyboard():
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
     welcome_text = (
-        "خیلی خوش اومدی رفیق\n"
-        "اینجا قراره ترس‌هاتو کنار بزاری\n"
-        "😎 و جزو آدم‌های قدرتمند توی این دنیا بشی 😎\n\n"
-        "هر سوالی درباره ترید و بازار داری بپرس، جواب می‌دم."
+        "اومدی\n"
+        "💸پس بریم بگاییم 💸"
     )
     bot.reply_to(message, welcome_text, reply_markup=main_reply_keyboard())
 
@@ -597,7 +564,7 @@ def handle_report_callback(call):
             pass
 
 # ==========================================
-# ۱۰. زمان‌بند و وب‌سرور
+# ۹. زمان‌بند و وب‌سرور
 # ==========================================
 def run_scheduler():
     schedule.every(CHECK_INTERVAL_MINUTES).minutes.do(analyze_and_send)
@@ -637,7 +604,7 @@ def run_server():
     server.serve_forever()
 
 # ==========================================
-# ۱۱. اجرا
+# ۱۰. اجرا
 # ==========================================
 if __name__ == "__main__":
     try:
@@ -649,5 +616,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (SMC + ORB + AI Chat with Web Search)... 🚀")
+    print("Gold Bot is running (SMC + ORB)... 🚀")
     run_server()
