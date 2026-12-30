@@ -244,13 +244,13 @@ def send_signal_and_get_id(text):
     user_msg_id = None
     channel_msg_id = None
     try:
-        sent_user = bot.send_message(MY_CHAT_ID, text, parse_mode="Markdown")
+        sent_user = bot.send_message(MY_CHAT_ID, text)
         user_msg_id = sent_user.message_id
     except Exception as e:
         print(f"خطا ارسال به کاربر: {e}")
     if CHANNEL_ID:
         try:
-            sent_channel = bot.send_message(CHANNEL_ID, text, parse_mode="Markdown")
+            sent_channel = bot.send_message(CHANNEL_ID, text)
             channel_msg_id = sent_channel.message_id
         except Exception as e:
             print(f"خطا ارسال به کانال: {e}")
@@ -303,7 +303,7 @@ def send_signal_message(direction, entry, sl, tp1, tp2, tp3, tp4, now, session_n
     text = (
         f"{title}\n\n"
         f"نماد: XAUUSD (طلا)\n\n"
-        f"⚪ قیمت ورود: **{entry:.2f}**\n\n"
+        f"⚪ قیمت ورود: {entry:.2f}\n\n"
         f"🟢 TP1: {tp1:.2f}\n\n"
         f"🟢 TP2: {tp2:.2f}\n\n"
         f"🟢 TP3: {tp3:.2f}\n\n"
@@ -538,7 +538,7 @@ def handle_ai_chat(message):
         response = groq_client.chat.completions.create(
             model=GROQ_MODEL,
             messages=[
-                {"role": "system", "content": "تو یک دستیار هوشمند فارسی‌زبان هستی که به سوالات کاربران درباره بازار طلا، ارز دیجیتال و ترید پاسخ می‌دهی. پاسخ‌هایت کوتاه، دقیق و مفید باشند. اگه ازت درباره اخبار لحظه‌ای پرسیده شد، از قابلیت جستجوی وب استفاده کن."},
+                {"role": "system", "content": "تو یک دستیار هوشمند فارسی‌زبان هستی که به سوالات کاربران درباره بازار طلا، ارز دیجیتال و ترید پاسخ می‌دهی. پاسخ‌هایت کوتاه، دقیق و مفید باشند. اگه ازت درباره اخبار لحظه‌ای پرسیده شد، از قابلیت جستجوی وب استفاده کن. هرگز از فرمت Markdown استفاده نکن. فقط متن ساده بنویس. از ** و | و # استفاده نکن. لیست‌ها رو فقط با خط تیره - بنویس. جدول نکش."},
                 {"role": "user", "content": message.text}
             ],
             tools=[{"type": "browser_search"}],
