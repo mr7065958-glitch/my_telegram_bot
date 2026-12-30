@@ -21,41 +21,37 @@ MY_CHAT_ID = os.getenv("MY_CHAT_ID", "7232581146")
 CHANNEL_ID = os.getenv("CHANNEL_ID", "-1005638078036")
 PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onrender.com")
 
-TIMEFRAME = "1m"
-CHECK_INTERVAL_MINUTES = 1
+TIMEFRAME = "5m"
+CHECK_INTERVAL_MINUTES = 5
 
-SIGNAL_COOLDOWN_SECONDS = 60
-OPPOSITE_COOLDOWN_SECONDS = 180
+SIGNAL_COOLDOWN_SECONDS = 1800      # ۳۰ دقیقه
+OPPOSITE_COOLDOWN_SECONDS = 3600    # ۶۰ دقیقه
 
-SIGNAL_START_HOUR = 9
-SIGNAL_END_HOUR = 21
+# سشن‌های ORB (به وقت ایران)
+# لندن: ۸:۰۰ تا ۸:۳۰ (وقت لندن) ≈ ۱۰:۳۰ تا ۱۱:۰۰ (وقت ایران)
+# نیویورک: ۹:۳۰ تا ۱۰:۰۰ (وقت نیویورک) ≈ ۱۷:۰۰ تا ۱۷:۳۰ (وقت ایران)
+ORB_SESSIONS = [
+    {"name": "London", "start_hour": 10, "start_minute": 30, "end_hour": 11, "end_minute": 0},
+    {"name": "New York", "start_hour": 17, "start_minute": 0, "end_hour": 17, "end_minute": 30},
+]
 
-STRUCTURE_LOOKBACK = 5
-RSI_PERIOD = 14
-
-ATR_PERIOD = 14
-MIN_ATR_PIPS = 2
-
-# فیلتر رنج
-ADX_PERIOD = 14
-ADX_MIN = 20
-ATR_RANGE_MULTIPLIER = 0.8
+MAX_SIGNALS_PER_DAY = 4
 
 PIP_VALUE = 0.1
-SL_PIPS = 20
+MAX_SL_PIPS = 30
 TP1_PIPS = 20
 TP2_PIPS = 40
 TP3_PIPS = 60
 TP4_PIPS = 80
 
-MAX_ACTIVE_SIGNALS = 3
+ATR_PERIOD = 14
+ATR_RANGE_MULTIPLIER = 1.5
 
 MONITOR_INTERVAL_SECONDS = 5
 
-# حداقل زمان برای ثبت در گزارش (۱۰ ثانیه)
-MIN_SIGNAL_LIFETIME_SECONDS = 10
-
 signal_history = []
+daily_signal_count = {}
+current_day = None
 
 # ==========================================
 # ۲. دریافت داده و اندیکاتورها
@@ -86,13 +82,6 @@ def get_live_price():
         print(f"خطا در دریافت قیمت لحظه‌ای: {e}")
     return None
 
-def calculate_rsi(df, period=RSI_PERIOD):
-    delta = df["close"].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-    rs = gain / loss
-    return 100 - (100 / (1 + rs))
-
 def calculate_atr(df, period=ATR_PERIOD):
     high_low = df["high"] - df["low"]
     high_close = np.abs(df["high"] - df["close"].shift())
@@ -100,77 +89,136 @@ def calculate_atr(df, period=ATR_PERIOD):
     tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
     return tr.rolling(window=period).mean()
 
-def calculate_adx(df, period=ADX_PERIOD):
-    high = df["high"]
-    low = df["low"]
-    close = df["close"]
-    plus_dm = high.diff()
-    minus_dm = -low.diff()
-    plus_dm = plus_dm.where((plus_dm > minus_dm) & (plus_dm > 0), 0.0)
-    minus_dm = minus_dm.where((minus_dm > plus_dm) & (minus_dm > 0), 0.0)
-    tr1 = high - low
-    tr2 = (high - close.shift()).abs()
-    tr3 = (low - close.shift()).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    atr = tr.rolling(window=period).mean()
-    plus_di = 100 * (plus_dm.rolling(window=period).mean() / atr)
-    minus_di = 100 * (minus_dm.rolling(window=period).mean() / atr)
-    dx = 100 * ((plus_di - minus_di).abs() / (plus_di + minus_di))
-    adx = dx.rolling(window=period).mean()
-    return adx
-
 def round_price(price):
-    """گرد کردن قیمت به مضرب ۰.۱۰"""
     return round(round(price * 10) / 10, 2)
 
 # ==========================================
-# ۳. تشخیص شکست ساختار + فیلتر رنج
+# ۳. تشخیص ORB و SMC
 # ==========================================
-def detect_structure_break(df):
-    if len(df) < STRUCTURE_LOOKBACK + 5:
-        return None
-    recent = df.iloc[-STRUCTURE_LOOKBACK-1:-1]
-    last = df.iloc[-1]
-    resistance = recent["high"].max()
-    support = recent["low"].min()
-    if last["close"] > resistance:
-        return "BUY"
-    if last["close"] < support:
-        return "SELL"
+def get_active_orb_session(now):
+    """تشخیص اینکه الان توی کدوم سشن ORB هستیم"""
+    for session in ORB_SESSIONS:
+        start = now.replace(hour=session["start_hour"], minute=session["start_minute"], second=0, microsecond=0)
+        end = now.replace(hour=session["end_hour"], minute=session["end_minute"], second=0, microsecond=0)
+        if start <= now <= end:
+            return session
     return None
 
-def check_strategy(df):
-    if len(df) < 40:
+def get_orb_range(df, session, now):
+    """محاسبه محدوده ORB (سقف و کف ۳۰ دقیقه اول سشن)"""
+    start = now.replace(hour=session["start_hour"], minute=session["start_minute"], second=0, microsecond=0)
+    end = now.replace(hour=session["end_hour"], minute=session["end_minute"], second=0, microsecond=0)
+    orb_data = df[(df.index >= start) & (df.index <= end)]
+    if orb_data.empty:
         return None, None
-    rsi_series = calculate_rsi(df)
-    atr_series = calculate_atr(df)
-    adx_series = calculate_adx(df)
-    last_rsi = float(rsi_series.iloc[-1])
-    last_atr = float(atr_series.iloc[-1]) if not pd.isna(atr_series.iloc[-1]) else 0
-    last_adx = float(adx_series.iloc[-1]) if not pd.isna(adx_series.iloc[-1]) else 0
-    avg_atr = float(atr_series.iloc[-20:].mean()) if not pd.isna(atr_series.iloc[-20:].mean()) else 0
+    return float(orb_data["high"].max()), float(orb_data["low"].min())
 
-    if last_atr < MIN_ATR_PIPS * PIP_VALUE:
-        print(f"ATR پایین ({last_atr:.2f}) - بازار رنج.")
-        return None, None
+def detect_order_block(df, direction):
+    """تشخیص Order Block: آخرین کندل مخالف قبل از حرکت قوی"""
+    if len(df) < 10:
+        return None
+    # پیدا کردن آخرین کندل مخالف
+    for i in range(len(df) - 3, -1, -1):
+        candle = df.iloc[i]
+        next_candle = df.iloc[i + 1]
+        body = abs(candle["close"] - candle["open"])
+        next_body = abs(next_candle["close"] - next_candle["open"])
+        if direction == "BUY":
+            # کندل نزولی قبل از حرکت صعودی قوی
+            if candle["close"] < candle["open"] and next_candle["close"] > next_candle["open"] and next_body > body * 1.5:
+                return {"high": float(candle["high"]), "low": float(candle["low"])}
+        else:
+            # کندل صعودی قبل از حرکت نزولی قوی
+            if candle["close"] > candle["open"] and next_candle["close"] < next_candle["open"] and next_body > body * 1.5:
+                return {"high": float(candle["high"]), "low": float(candle["low"])}
+    return None
 
-    if last_adx < ADX_MIN:
-        print(f"ADX پایین ({last_adx:.1f}) - بازار رنج.")
-        return None, None
-    if avg_atr > 0 and last_atr < avg_atr * ATR_RANGE_MULTIPLIER:
-        print(f"ATR نسبی پایین ({last_atr:.2f} < {avg_atr * ATR_RANGE_MULTIPLIER:.2f}) - بازار رنج.")
-        return None, None
+def detect_fvg(df, direction):
+    """تشخیص Fair Value Gap (شکاف بین کندل اول و سوم)"""
+    if len(df) < 5:
+        return None
+    # بررسی ۵ کندل اخیر
+    for i in range(len(df) - 3, len(df) - 1):
+        if i < 1:
+            continue
+        c1 = df.iloc[i - 1]
+        c3 = df.iloc[i + 1]
+        if direction == "BUY":
+            # شکاف صعودی: low کندل سوم > high کندل اول
+            if c3["low"] > c1["high"]:
+                return {"high": float(c3["low"]), "low": float(c1["high"])}
+        else:
+            # شکاف نزولی: high کندل سوم < low کندل اول
+            if c3["high"] < c1["low"]:
+                return {"high": float(c1["low"]), "low": float(c3["high"])}
+    return None
 
-    breakout_dir = detect_structure_break(df)
-    if breakout_dir is None:
-        return None, None
-    if breakout_dir == "BUY":
-        rsi_ok = last_rsi > 45
+def detect_liquidity_sweep(df, direction):
+    """تشخیص Liquidity Sweep (جارو کردن نقدینگی)"""
+    if len(df) < 10:
+        return False
+    recent = df.iloc[-10:]
+    last = df.iloc[-1]
+    if direction == "BUY":
+        # قیمت کف قبلی رو زده ولی برگشته بالا
+        prev_low = recent["low"].iloc[:-1].min()
+        return last["low"] < prev_low and last["close"] > prev_low
     else:
-        rsi_ok = last_rsi < 55
-    if not rsi_ok:
-        return None, None
-    return breakout_dir, "متوسط"
+        prev_high = recent["high"].iloc[:-1].max()
+        return last["high"] > prev_high and last["close"] < prev_high
+
+def check_strategy(df, now):
+    if len(df) < 50:
+        return None, None, None, None
+    session = get_active_orb_session(now)
+    if session is None:
+        return None, None, None, None
+    orb_high, orb_low = get_orb_range(df, session, now)
+    if orb_high is None or orb_low is None:
+        return None, None, None, None
+    atr_series = calculate_atr(df)
+    last_atr = float(atr_series.iloc[-1]) if not pd.isna(atr_series.iloc[-1]) else 0
+    if last_atr == 0:
+        return None, None, None, None
+    orb_range = orb_high - orb_low
+    if orb_range < last_atr * ATR_RANGE_MULTIPLIER:
+        print(f"ORB range خیلی کوچیک ({orb_range:.2f} < {last_atr * ATR_RANGE_MULTIPLIER:.2f})")
+        return None, None, None, None
+    last = df.iloc[-1]
+    # شکست ORB
+    if last["close"] > orb_high:
+        direction = "BUY"
+    elif last["close"] < orb_low:
+        direction = "SELL"
+    else:
+        return None, None, None, None
+    # SMC: Order Block یا FVG
+    ob = detect_order_block(df, direction)
+    fvg = detect_fvg(df, direction)
+    sweep = detect_liquidity_sweep(df, direction)
+    if not (ob or fvg):
+        return None, None, None, None
+    if not sweep:
+        return None, None, None, None
+    # محاسبه استاپ داینامیک (پشت OB یا FVG)
+    if ob:
+        if direction == "BUY":
+            sl = round_price(ob["low"] - 2 * PIP_VALUE)
+        else:
+            sl = round_price(ob["high"] + 2 * PIP_VALUE)
+    else:
+        if direction == "BUY":
+            sl = round_price(fvg["low"] - 2 * PIP_VALUE)
+        else:
+            sl = round_price(fvg["high"] + 2 * PIP_VALUE)
+    entry = round_price(float(last["close"]))
+    sl_distance_pips = abs(entry - sl) / PIP_VALUE
+    if sl_distance_pips > MAX_SL_PIPS:
+        if direction == "BUY":
+            sl = round_price(entry - MAX_SL_PIPS * PIP_VALUE)
+        else:
+            sl = round_price(entry + MAX_SL_PIPS * PIP_VALUE)
+    return direction, entry, sl, session["name"]
 
 # ==========================================
 # ۴. وضعیت‌ها و پیام‌ها
@@ -182,10 +230,9 @@ signal_lock = threading.Lock()
 active_signals = {}
 
 def record_signal_result(sig, result, close_time):
-    """ثبت نتیجه سیگنال در تاریخچه با بررسی زمان"""
     open_time = sig.get("open_time", pd.Timestamp.now(tz="Asia/Tehran"))
     lifetime = (close_time - open_time).total_seconds()
-    ignored = lifetime < MIN_SIGNAL_LIFETIME_SECONDS
+    ignored = lifetime < 10
     signal_history.append({
         "time": open_time,
         "close_time": close_time,
@@ -198,7 +245,7 @@ def record_signal_result(sig, result, close_time):
         "tp3": sig["tp3"],
         "tp4": sig.get("tp4", 0),
         "result": result,
-        "source": sig.get("source", "1m"),
+        "source": "5m",
         "ignored": ignored
     })
 
@@ -238,31 +285,26 @@ def send_reply_to_signal(sig, text):
             print(f"خطا ارسال ریپلای به کانال: {e}")
 
 def send_sl_message(sig):
-    text = "❌ SL"
-    send_reply_to_signal(sig, text)
+    send_reply_to_signal(sig, "❌ SL")
     record_signal_result(sig, "SL", pd.Timestamp.now(tz="Asia/Tehran"))
 
 def send_tp1_message(sig):
-    text = "✅ TP 1\n(20 pip)"
-    send_reply_to_signal(sig, text)
+    send_reply_to_signal(sig, "✅ TP 1\n(20 pip)")
     record_signal_result(sig, "TP1", pd.Timestamp.now(tz="Asia/Tehran"))
 
 def send_tp2_message(sig):
-    text = "✅ TP 2\n(40 pip)"
-    send_reply_to_signal(sig, text)
+    send_reply_to_signal(sig, "✅ TP 2\n(40 pip)")
     record_signal_result(sig, "TP2", pd.Timestamp.now(tz="Asia/Tehran"))
 
 def send_tp3_message(sig):
-    text = "✅ TP 3\n(60 pip)"
-    send_reply_to_signal(sig, text)
+    send_reply_to_signal(sig, "✅ TP 3\n(60 pip)")
     record_signal_result(sig, "TP3", pd.Timestamp.now(tz="Asia/Tehran"))
 
 def send_tp4_message(sig):
-    text = "✅ FULL TARGET\n(80 pip)"
-    send_reply_to_signal(sig, text)
+    send_reply_to_signal(sig, "✅ FULL TARGET\n(80 pip)")
     record_signal_result(sig, "TP4", pd.Timestamp.now(tz="Asia/Tehran"))
 
-def send_signal_message(direction, entry, sl, tp1, tp2, tp3, tp4, now, tf=TIMEFRAME):
+def send_signal_message(direction, entry, sl, tp1, tp2, tp3, tp4, now, session_name):
     if direction == "BUY":
         title = "🟢🟢🟢 سیگنال خرید (Buy) 🟢🟢🟢"
     else:
@@ -276,6 +318,7 @@ def send_signal_message(direction, entry, sl, tp1, tp2, tp3, tp4, now, tf=TIMEFR
         f"🟢 TP3: {tp3:.2f}\n\n"
         f"🟢 TP4: {tp4:.2f}\n\n"
         f"🔴 SL: {sl:.2f}\n\n"
+        f"سشن: {session_name}\n\n"
         f"زمان: {now.strftime('%Y-%m-%d %H:%M')} (ایران)"
     )
     return send_signal_and_get_id(text)
@@ -356,21 +399,26 @@ def live_monitor_loop():
 # ۶. تحلیل اصلی
 # ==========================================
 def analyze_and_send():
-    global last_signal_direction, last_signal_time
+    global last_signal_direction, last_signal_time, current_day, daily_signal_count
     if not analyze_lock.acquire(blocking=False):
         return
     try:
         now = pd.Timestamp.now(tz="Asia/Tehran")
-        if not (SIGNAL_START_HOUR <= now.hour < SIGNAL_END_HOUR):
-            print(f"خارج از بازه سیگنال ({now.strftime('%H:%M')})")
+        today = now.strftime("%Y-%m-%d")
+        if current_day != today:
+            current_day = today
+            daily_signal_count = {}
+        count = daily_signal_count.get(today, 0)
+        if count >= MAX_SIGNALS_PER_DAY:
+            print(f"حداکثر سیگنال روزانه ({MAX_SIGNALS_PER_DAY}) رسیده.")
             return
         df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
-        if df is None or len(df) < 40:
+        if df is None or len(df) < 50:
             return
         with signal_lock:
-            if len(active_signals) >= MAX_ACTIVE_SIGNALS:
+            if len(active_signals) >= 1:
                 return
-        direction, strength = check_strategy(df)
+        direction, entry, sl, session_name = check_strategy(df, now)
         if direction is None:
             print(f"بررسی {now.strftime('%H:%M')} - سیگنالی نیست.")
             return
@@ -380,20 +428,17 @@ def analyze_and_send():
                 return
             if direction != last_signal_direction and elapsed < OPPOSITE_COOLDOWN_SECONDS:
                 return
-        entry = round_price(float(df["close"].iloc[-1]))
         if direction == "BUY":
-            sl = round_price(entry - SL_PIPS * PIP_VALUE)
             tp1 = round_price(entry + TP1_PIPS * PIP_VALUE)
             tp2 = round_price(entry + TP2_PIPS * PIP_VALUE)
             tp3 = round_price(entry + TP3_PIPS * PIP_VALUE)
             tp4 = round_price(entry + TP4_PIPS * PIP_VALUE)
         else:
-            sl = round_price(entry + SL_PIPS * PIP_VALUE)
             tp1 = round_price(entry - TP1_PIPS * PIP_VALUE)
             tp2 = round_price(entry - TP2_PIPS * PIP_VALUE)
             tp3 = round_price(entry - TP3_PIPS * PIP_VALUE)
             tp4 = round_price(entry - TP4_PIPS * PIP_VALUE)
-        user_msg_id, channel_msg_id = send_signal_message(direction, entry, sl, tp1, tp2, tp3, tp4, now, tf=TIMEFRAME)
+        user_msg_id, channel_msg_id = send_signal_message(direction, entry, sl, tp1, tp2, tp3, tp4, now, session_name)
         with signal_lock:
             sig_key = f"main_{now.strftime('%Y%m%d%H%M%S')}"
             active_signals[sig_key] = {
@@ -408,10 +453,11 @@ def analyze_and_send():
                 "tp2_sent": False,
                 "tp3_sent": False,
                 "open_time": now,
-                "source": "1m",
+                "source": "5m",
                 "user_msg_id": user_msg_id,
                 "channel_msg_id": channel_msg_id
             }
+        daily_signal_count[today] = count + 1
         last_signal_direction = direction
         last_signal_time = now
     except Exception as e:
@@ -420,7 +466,7 @@ def analyze_and_send():
         analyze_lock.release()
 
 # ==========================================
-# ۷. گزارشات سیگنال (با حذف سیگنال‌های کمتر از ۱۰ ثانیه)
+# ۷. گزارشات سیگنال
 # ==========================================
 def build_signal_report(period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
@@ -588,5 +634,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (Range Filter + New Format + Ignore <10s)... 🚀")
+    print("Gold Bot is running (SMC + ORB + Dynamic SL + 4 TPs)... 🚀")
     run_server()
