@@ -10,6 +10,7 @@ import telebot.types
 import schedule
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timedelta
+from openai import OpenAI
 
 # ==========================================
 # ۱. تنظیمات
@@ -21,15 +22,19 @@ MY_CHAT_ID = os.getenv("MY_CHAT_ID", "7232581146")
 CHANNEL_ID = os.getenv("CHANNEL_ID", "-1005638078036")
 PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onrender.com")
 
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+groq_client = OpenAI(
+    base_url="https://api.groq.com/openai/v1",
+    api_key=GROQ_API_KEY
+)
+GROQ_MODEL = "openai/gpt-oss-20b"
+
 TIMEFRAME = "5m"
 CHECK_INTERVAL_MINUTES = 5
 
-SIGNAL_COOLDOWN_SECONDS = 1800      # ۳۰ دقیقه
-OPPOSITE_COOLDOWN_SECONDS = 3600    # ۶۰ دقیقه
+SIGNAL_COOLDOWN_SECONDS = 1800
+OPPOSITE_COOLDOWN_SECONDS = 3600
 
-# سشن‌های ORB (به وقت ایران)
-# لندن: ۸:۰۰ تا ۸:۳۰ (وقت لندن) ≈ ۱۰:۳۰ تا ۱۱:۰۰ (وقت ایران)
-# نیویورک: ۹:۳۰ تا ۱۰:۰۰ (وقت نیویورک) ≈ ۱۷:۰۰ تا ۱۷:۳۰ (وقت ایران)
 ORB_SESSIONS = [
     {"name": "London", "start_hour": 10, "start_minute": 30, "end_hour": 11, "end_minute": 0},
     {"name": "New York", "start_hour": 17, "start_minute": 0, "end_hour": 17, "end_minute": 30},
@@ -48,6 +53,7 @@ ATR_PERIOD = 14
 ATR_RANGE_MULTIPLIER = 1.5
 
 MONITOR_INTERVAL_SECONDS = 5
+MIN_SIGNAL_LIFETIME_SECONDS = 10
 
 signal_history = []
 daily_signal_count = {}
@@ -96,7 +102,6 @@ def round_price(price):
 # ۳. تشخیص ORB و SMC
 # ==========================================
 def get_active_orb_session(now):
-    """تشخیص اینکه الان توی کدوم سشن ORB هستیم"""
     for session in ORB_SESSIONS:
         start = now.replace(hour=session["start_hour"], minute=session["start_minute"], second=0, microsecond=0)
         end = now.replace(hour=session["end_hour"], minute=session["end_minute"], second=0, microsecond=0)
@@ -105,7 +110,6 @@ def get_active_orb_session(now):
     return None
 
 def get_orb_range(df, session, now):
-    """محاسبه محدوده ORB (سقف و کف ۳۰ دقیقه اول سشن)"""
     start = now.replace(hour=session["start_hour"], minute=session["start_minute"], second=0, microsecond=0)
     end = now.replace(hour=session["end_hour"], minute=session["end_minute"], second=0, microsecond=0)
     orb_data = df[(df.index >= start) & (df.index <= end)]
@@ -114,53 +118,43 @@ def get_orb_range(df, session, now):
     return float(orb_data["high"].max()), float(orb_data["low"].min())
 
 def detect_order_block(df, direction):
-    """تشخیص Order Block: آخرین کندل مخالف قبل از حرکت قوی"""
     if len(df) < 10:
         return None
-    # پیدا کردن آخرین کندل مخالف
     for i in range(len(df) - 3, -1, -1):
         candle = df.iloc[i]
         next_candle = df.iloc[i + 1]
         body = abs(candle["close"] - candle["open"])
         next_body = abs(next_candle["close"] - next_candle["open"])
         if direction == "BUY":
-            # کندل نزولی قبل از حرکت صعودی قوی
             if candle["close"] < candle["open"] and next_candle["close"] > next_candle["open"] and next_body > body * 1.5:
                 return {"high": float(candle["high"]), "low": float(candle["low"])}
         else:
-            # کندل صعودی قبل از حرکت نزولی قوی
             if candle["close"] > candle["open"] and next_candle["close"] < next_candle["open"] and next_body > body * 1.5:
                 return {"high": float(candle["high"]), "low": float(candle["low"])}
     return None
 
 def detect_fvg(df, direction):
-    """تشخیص Fair Value Gap (شکاف بین کندل اول و سوم)"""
     if len(df) < 5:
         return None
-    # بررسی ۵ کندل اخیر
     for i in range(len(df) - 3, len(df) - 1):
         if i < 1:
             continue
         c1 = df.iloc[i - 1]
         c3 = df.iloc[i + 1]
         if direction == "BUY":
-            # شکاف صعودی: low کندل سوم > high کندل اول
             if c3["low"] > c1["high"]:
                 return {"high": float(c3["low"]), "low": float(c1["high"])}
         else:
-            # شکاف نزولی: high کندل سوم < low کندل اول
             if c3["high"] < c1["low"]:
                 return {"high": float(c1["low"]), "low": float(c3["high"])}
     return None
 
 def detect_liquidity_sweep(df, direction):
-    """تشخیص Liquidity Sweep (جارو کردن نقدینگی)"""
     if len(df) < 10:
         return False
     recent = df.iloc[-10:]
     last = df.iloc[-1]
     if direction == "BUY":
-        # قیمت کف قبلی رو زده ولی برگشته بالا
         prev_low = recent["low"].iloc[:-1].min()
         return last["low"] < prev_low and last["close"] > prev_low
     else:
@@ -182,17 +176,15 @@ def check_strategy(df, now):
         return None, None, None, None
     orb_range = orb_high - orb_low
     if orb_range < last_atr * ATR_RANGE_MULTIPLIER:
-        print(f"ORB range خیلی کوچیک ({orb_range:.2f} < {last_atr * ATR_RANGE_MULTIPLIER:.2f})")
+        print(f"ORB range خیلی کوچیک ({orb_range:.2f})")
         return None, None, None, None
     last = df.iloc[-1]
-    # شکست ORB
     if last["close"] > orb_high:
         direction = "BUY"
     elif last["close"] < orb_low:
         direction = "SELL"
     else:
         return None, None, None, None
-    # SMC: Order Block یا FVG
     ob = detect_order_block(df, direction)
     fvg = detect_fvg(df, direction)
     sweep = detect_liquidity_sweep(df, direction)
@@ -200,7 +192,6 @@ def check_strategy(df, now):
         return None, None, None, None
     if not sweep:
         return None, None, None, None
-    # محاسبه استاپ داینامیک (پشت OB یا FVG)
     if ob:
         if direction == "BUY":
             sl = round_price(ob["low"] - 2 * PIP_VALUE)
@@ -232,7 +223,7 @@ active_signals = {}
 def record_signal_result(sig, result, close_time):
     open_time = sig.get("open_time", pd.Timestamp.now(tz="Asia/Tehran"))
     lifetime = (close_time - open_time).total_seconds()
-    ignored = lifetime < 10
+    ignored = lifetime < MIN_SIGNAL_LIFETIME_SECONDS
     signal_history.append({
         "time": open_time,
         "close_time": close_time,
@@ -538,7 +529,30 @@ def build_signal_report(period):
     return text
 
 # ==========================================
-# ۸. منوی اصلی
+# ۸. دستیار هوش مصنوعی Groq (با جستجوی وب)
+# ==========================================
+@bot.message_handler(func=lambda msg: msg.text and not msg.text.startswith('/') and msg.text != "📈 گزارشات سیگنال‌ها")
+def handle_ai_chat(message):
+    try:
+        bot.send_chat_action(message.chat.id, 'typing')
+        response = groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[
+                {"role": "system", "content": "تو یک دستیار هوشمند فارسی‌زبان هستی که به سوالات کاربران درباره بازار طلا، ارز دیجیتال و ترید پاسخ می‌دهی. پاسخ‌هایت کوتاه، دقیق و مفید باشند. اگه ازت درباره اخبار لحظه‌ای پرسیده شد، از قابلیت جستجوی وب استفاده کن."},
+                {"role": "user", "content": message.text}
+            ],
+            tools=[{"type": "browser_search"}],
+            max_tokens=1024,
+            temperature=0.7
+        )
+        reply_text = response.choices[0].message.content
+        bot.reply_to(message, reply_text)
+    except Exception as e:
+        print(f"خطا Groq: {e}")
+        bot.reply_to(message, f"❌ خطا در پردازش: {e}")
+
+# ==========================================
+# ۹. منوی اصلی
 # ==========================================
 def main_reply_keyboard():
     keyboard = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=1)
@@ -551,7 +565,8 @@ def send_welcome(message):
     welcome_text = (
         "خیلی خوش اومدی رفیق\n"
         "اینجا قراره ترس‌هاتو کنار بزاری\n"
-        "😎 و جزو آدم‌های قدرتمند توی این دنیا بشی 😎"
+        "😎 و جزو آدم‌های قدرتمند توی این دنیا بشی 😎\n\n"
+        "هر سوالی درباره ترید و بازار داری بپرس، جواب می‌دم."
     )
     bot.reply_to(message, welcome_text, reply_markup=main_reply_keyboard())
 
@@ -582,7 +597,7 @@ def handle_report_callback(call):
             pass
 
 # ==========================================
-# ۹. زمان‌بند و وب‌سرور
+# ۱۰. زمان‌بند و وب‌سرور
 # ==========================================
 def run_scheduler():
     schedule.every(CHECK_INTERVAL_MINUTES).minutes.do(analyze_and_send)
@@ -622,7 +637,7 @@ def run_server():
     server.serve_forever()
 
 # ==========================================
-# ۱۰. اجرا
+# ۱۱. اجرا
 # ==========================================
 if __name__ == "__main__":
     try:
@@ -634,5 +649,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (SMC + ORB + Dynamic SL + 4 TPs)... 🚀")
+    print("Gold Bot is running (SMC + ORB + AI Chat with Web Search)... 🚀")
     run_server()
