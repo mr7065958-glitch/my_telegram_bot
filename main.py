@@ -27,19 +27,38 @@ CHECK_INTERVAL_MINUTES = 5
 SIGNAL_COOLDOWN_SECONDS = 1800
 OPPOSITE_COOLDOWN_SECONDS = 3600
 
+# سشن‌های ORB (به وقت ایران)
 ORB_SESSIONS = [
     {"name": "London", "start_hour": 10, "start_minute": 30, "end_hour": 11, "end_minute": 0},
     {"name": "New York", "start_hour": 17, "start_minute": 0, "end_hour": 17, "end_minute": 30},
 ]
 
-MAX_SIGNALS_PER_DAY = 4
+# نمادها و تنظیمات جداگانه
+SYMBOLS = {
+    "GOLD": {
+        "name_fa": "طلا",
+        "emoji": "🥇",
+        "source": "biquote",
+        "api_symbol": "XAUUSD",
+        "sl_dollars": None,      # داینامیک (پشت OB/FVG)
+        "tp_pips": [20, 40, 60, 80],
+        "pip_value": 0.1,
+        "max_sl_pips": 30,
+        "max_signals_per_day": 3,
+    },
+    "BTCUSDT": {
+        "name_fa": "بیت کوین",
+        "emoji": "🪙",
+        "source": "bybit",
+        "api_symbol": "BTCUSDT",
+        "sl_dollars": 150,
+        "tp_dollars": [150, 300, 450, 600],
+        "max_signals_per_day": 2,
+    },
+}
 
-PIP_VALUE = 0.1
-MAX_SL_PIPS = 30
-TP1_PIPS = 20
-TP2_PIPS = 40
-TP3_PIPS = 60
-TP4_PIPS = 80
+# فقط روزهای دوشنبه تا جمعه (weekday: 0=Monday, 4=Friday)
+TRADING_DAYS = [0, 1, 2, 3, 4]
 
 ATR_PERIOD = 14
 ATR_RANGE_MULTIPLIER = 1.5
@@ -54,7 +73,7 @@ current_day = None
 # ==========================================
 # ۲. دریافت داده و اندیکاتورها
 # ==========================================
-def get_xauusd_ohlc(interval=TIMEFRAME, limit=200):
+def get_gold_ohlc(interval=TIMEFRAME, limit=200):
     url = "https://biquote.io/api/XAUUSD/ohlc"
     params = {"interval": interval, "limit": limit}
     r = requests.get(url, params=params, timeout=15)
@@ -67,17 +86,45 @@ def get_xauusd_ohlc(interval=TIMEFRAME, limit=200):
         df = df[df["isOpen"] == False]
     return df
 
-def get_live_price():
+def get_btc_ohlc(interval=TIMEFRAME, limit=200):
+    url = "https://api.bybit.com/v5/market/kline"
+    params = {"category": "linear", "symbol": "BTCUSDT", "interval": interval.replace("m", ""), "limit": limit}
+    r = requests.get(url, params=params, timeout=15)
+    r.raise_for_status()
+    data = r.json()
+    if data.get("retCode") != 0:
+        raise ValueError(f"Bybit error: {data}")
+    rows = data["result"]["list"][::-1]
+    df = pd.DataFrame(rows, columns=["openTime", "open", "high", "low", "close", "volume", "turnover"])
+    df["openTime"] = pd.to_datetime(df["openTime"].astype(float), unit="ms", utc=True)
+    df["openTime"] = df["openTime"].dt.tz_convert("Asia/Tehran")
+    for col in ["open", "high", "low", "close"]:
+        df[col] = df[col].astype(float)
+    df = df.set_index("openTime").sort_index()
+    if len(df) > 1:
+        df = df.iloc[:-1]
+    return df
+
+def get_live_price(symbol_key):
     try:
-        url = "https://biquote.io/api/XAUUSD"
-        r = requests.get(url, timeout=5)
-        if r.status_code == 200:
-            data = r.json()
-            price = data.get("mid") or data.get("price") or data.get("bid") or data.get("ask")
-            if price is not None:
-                return float(price)
+        if symbol_key == "GOLD":
+            url = "https://biquote.io/api/XAUUSD"
+            r = requests.get(url, timeout=5)
+            if r.status_code == 200:
+                data = r.json()
+                price = data.get("mid") or data.get("price") or data.get("bid") or data.get("ask")
+                if price is not None:
+                    return float(price)
+        elif symbol_key == "BTCUSDT":
+            url = "https://api.bybit.com/v5/market/tickers"
+            params = {"category": "linear", "symbol": "BTCUSDT"}
+            r = requests.get(url, params=params, timeout=5)
+            if r.status_code == 200:
+                data = r.json()
+                if data.get("retCode") == 0:
+                    return float(data["result"]["list"][0]["lastPrice"])
     except Exception as e:
-        print(f"خطا در دریافت قیمت لحظه‌ای: {e}")
+        print(f"خطا در دریافت قیمت لحظه‌ای ({symbol_key}): {e}")
     return None
 
 def calculate_atr(df, period=ATR_PERIOD):
@@ -153,7 +200,7 @@ def detect_liquidity_sweep(df, direction):
         prev_high = recent["high"].iloc[:-1].max()
         return last["high"] > prev_high and last["close"] < prev_high
 
-def check_strategy(df, now):
+def check_strategy(df, now, symbol_key):
     if len(df) < 50:
         return None, None, None, None
     session = get_active_orb_session(now)
@@ -168,7 +215,6 @@ def check_strategy(df, now):
         return None, None, None, None
     orb_range = orb_high - orb_low
     if orb_range < last_atr * ATR_RANGE_MULTIPLIER:
-        print(f"ORB range خیلی کوچیک ({orb_range:.2f})")
         return None, None, None, None
     last = df.iloc[-1]
     if last["close"] > orb_high:
@@ -184,30 +230,38 @@ def check_strategy(df, now):
         return None, None, None, None
     if not sweep:
         return None, None, None, None
-    if ob:
-        if direction == "BUY":
-            sl = round_price(ob["low"] - 2 * PIP_VALUE)
-        else:
-            sl = round_price(ob["high"] + 2 * PIP_VALUE)
-    else:
-        if direction == "BUY":
-            sl = round_price(fvg["low"] - 2 * PIP_VALUE)
-        else:
-            sl = round_price(fvg["high"] + 2 * PIP_VALUE)
     entry = round_price(float(last["close"]))
-    sl_distance_pips = abs(entry - sl) / PIP_VALUE
-    if sl_distance_pips > MAX_SL_PIPS:
-        if direction == "BUY":
-            sl = round_price(entry - MAX_SL_PIPS * PIP_VALUE)
+    cfg = SYMBOLS[symbol_key]
+    if cfg["source"] == "biquote":
+        if ob:
+            if direction == "BUY":
+                sl = round_price(ob["low"] - 2 * cfg["pip_value"])
+            else:
+                sl = round_price(ob["high"] + 2 * cfg["pip_value"])
         else:
-            sl = round_price(entry + MAX_SL_PIPS * PIP_VALUE)
+            if direction == "BUY":
+                sl = round_price(fvg["low"] - 2 * cfg["pip_value"])
+            else:
+                sl = round_price(fvg["high"] + 2 * cfg["pip_value"])
+        sl_distance_pips = abs(entry - sl) / cfg["pip_value"]
+        if sl_distance_pips > cfg["max_sl_pips"]:
+            if direction == "BUY":
+                sl = round_price(entry - cfg["max_sl_pips"] * cfg["pip_value"])
+            else:
+                sl = round_price(entry + cfg["max_sl_pips"] * cfg["pip_value"])
+    else:
+        # بیت‌کوین: استاپ دلاری ثابت
+        if direction == "BUY":
+            sl = round_price(entry - cfg["sl_dollars"])
+        else:
+            sl = round_price(entry + cfg["sl_dollars"])
     return direction, entry, sl, session["name"]
 
 # ==========================================
 # ۴. وضعیت‌ها و پیام‌ها
 # ==========================================
-last_signal_direction = None
-last_signal_time = None
+last_signal_direction = {}
+last_signal_time = {}
 analyze_lock = threading.Lock()
 signal_lock = threading.Lock()
 active_signals = {}
@@ -220,6 +274,7 @@ def record_signal_result(sig, result, close_time):
         "time": open_time,
         "close_time": close_time,
         "lifetime": lifetime,
+        "symbol": sig["symbol"],
         "direction": sig["direction"],
         "entry": sig["entry"],
         "sl": sig["sl"],
@@ -228,7 +283,6 @@ def record_signal_result(sig, result, close_time):
         "tp3": sig["tp3"],
         "tp4": sig.get("tp4", 0),
         "result": result,
-        "source": "5m",
         "ignored": ignored
     })
 
@@ -272,29 +326,30 @@ def send_sl_message(sig):
     record_signal_result(sig, "SL", pd.Timestamp.now(tz="Asia/Tehran"))
 
 def send_tp1_message(sig):
-    send_reply_to_signal(sig, "✅ TP 1\n(20 pip)")
+    send_reply_to_signal(sig, "✅ TP 1")
     record_signal_result(sig, "TP1", pd.Timestamp.now(tz="Asia/Tehran"))
 
 def send_tp2_message(sig):
-    send_reply_to_signal(sig, "✅ TP 2\n(40 pip)")
+    send_reply_to_signal(sig, "✅ TP 2")
     record_signal_result(sig, "TP2", pd.Timestamp.now(tz="Asia/Tehran"))
 
 def send_tp3_message(sig):
-    send_reply_to_signal(sig, "✅ TP 3\n(60 pip)")
+    send_reply_to_signal(sig, "✅ TP 3")
     record_signal_result(sig, "TP3", pd.Timestamp.now(tz="Asia/Tehran"))
 
 def send_tp4_message(sig):
-    send_reply_to_signal(sig, "✅ FULL TARGET\n(80 pip)")
+    send_reply_to_signal(sig, "✅ FULL TARGET")
     record_signal_result(sig, "TP4", pd.Timestamp.now(tz="Asia/Tehran"))
 
-def send_signal_message(direction, entry, sl, tp1, tp2, tp3, tp4, now, session_name):
+def send_signal_message(symbol_key, direction, entry, sl, tp1, tp2, tp3, tp4, now, session_name):
+    cfg = SYMBOLS[symbol_key]
     if direction == "BUY":
         title = "🟢🟢🟢 سیگنال خرید (Buy) 🟢🟢🟢"
     else:
         title = "🔴🔴🔴 سیگنال فروش (Sell) 🔴🔴🔴"
     text = (
         f"{title}\n\n"
-        f"نماد: XAUUSD (طلا)\n\n"
+        f"نماد: {cfg['name_fa']} ({symbol_key})\n\n"
         f"⚪ قیمت ورود: **{entry:.2f}**\n\n"
         f"🟢 TP1: {tp1:.2f}\n\n"
         f"🟢 TP2: {tp2:.2f}\n\n"
@@ -317,11 +372,11 @@ def live_monitor_loop():
             if not signals_copy:
                 time.sleep(MONITOR_INTERVAL_SECONDS)
                 continue
-            price = get_live_price()
-            if price is None:
-                time.sleep(MONITOR_INTERVAL_SECONDS)
-                continue
             for key, sig in signals_copy.items():
+                symbol_key = sig["symbol"]
+                price = get_live_price(symbol_key)
+                if price is None:
+                    continue
                 direction = sig["direction"]
                 sl = sig["sl"]
                 tp1, tp2, tp3, tp4 = sig["tp1"], sig["tp2"], sig["tp3"], sig.get("tp4", 0)
@@ -382,67 +437,79 @@ def live_monitor_loop():
 # ۶. تحلیل اصلی
 # ==========================================
 def analyze_and_send():
-    global last_signal_direction, last_signal_time, current_day, daily_signal_count
+    global current_day, daily_signal_count
     if not analyze_lock.acquire(blocking=False):
         return
     try:
         now = pd.Timestamp.now(tz="Asia/Tehran")
+        if now.weekday() not in TRADING_DAYS:
+            print("آخر هفته - سیگنال صادر نمی‌شود.")
+            return
         today = now.strftime("%Y-%m-%d")
         if current_day != today:
             current_day = today
             daily_signal_count = {}
-        count = daily_signal_count.get(today, 0)
-        if count >= MAX_SIGNALS_PER_DAY:
-            print(f"حداکثر سیگنال روزانه ({MAX_SIGNALS_PER_DAY}) رسیده.")
-            return
-        df = get_xauusd_ohlc(interval=TIMEFRAME, limit=200)
-        if df is None or len(df) < 50:
-            return
-        with signal_lock:
-            if len(active_signals) >= 1:
-                return
-        direction, entry, sl, session_name = check_strategy(df, now)
-        if direction is None:
-            print(f"بررسی {now.strftime('%H:%M')} - سیگنالی نیست.")
-            return
-        if last_signal_time is not None:
-            elapsed = (now - last_signal_time).total_seconds()
-            if elapsed < SIGNAL_COOLDOWN_SECONDS:
-                return
-            if direction != last_signal_direction and elapsed < OPPOSITE_COOLDOWN_SECONDS:
-                return
-        if direction == "BUY":
-            tp1 = round_price(entry + TP1_PIPS * PIP_VALUE)
-            tp2 = round_price(entry + TP2_PIPS * PIP_VALUE)
-            tp3 = round_price(entry + TP3_PIPS * PIP_VALUE)
-            tp4 = round_price(entry + TP4_PIPS * PIP_VALUE)
-        else:
-            tp1 = round_price(entry - TP1_PIPS * PIP_VALUE)
-            tp2 = round_price(entry - TP2_PIPS * PIP_VALUE)
-            tp3 = round_price(entry - TP3_PIPS * PIP_VALUE)
-            tp4 = round_price(entry - TP4_PIPS * PIP_VALUE)
-        user_msg_id, channel_msg_id = send_signal_message(direction, entry, sl, tp1, tp2, tp3, tp4, now, session_name)
-        with signal_lock:
-            sig_key = f"main_{now.strftime('%Y%m%d%H%M%S')}"
-            active_signals[sig_key] = {
-                "direction": direction,
-                "entry": entry,
-                "sl": sl,
-                "tp1": tp1,
-                "tp2": tp2,
-                "tp3": tp3,
-                "tp4": tp4,
-                "tp1_sent": False,
-                "tp2_sent": False,
-                "tp3_sent": False,
-                "open_time": now,
-                "source": "5m",
-                "user_msg_id": user_msg_id,
-                "channel_msg_id": channel_msg_id
-            }
-        daily_signal_count[today] = count + 1
-        last_signal_direction = direction
-        last_signal_time = now
+        for symbol_key, cfg in SYMBOLS.items():
+            count_key = f"{today}_{symbol_key}"
+            count = daily_signal_count.get(count_key, 0)
+            if count >= cfg["max_signals_per_day"]:
+                continue
+            with signal_lock:
+                active_for_symbol = [s for s in active_signals.values() if s["symbol"] == symbol_key]
+                if len(active_for_symbol) >= 1:
+                    continue
+            try:
+                if symbol_key == "GOLD":
+                    df = get_gold_ohlc()
+                else:
+                    df = get_btc_ohlc()
+            except Exception as e:
+                print(f"خطا دریافت داده {symbol_key}: {e}")
+                continue
+            if df is None or len(df) < 50:
+                continue
+            direction, entry, sl, session_name = check_strategy(df, now, symbol_key)
+            if direction is None:
+                continue
+            if symbol_key in last_signal_time:
+                elapsed = (now - last_signal_time[symbol_key]).total_seconds()
+                if elapsed < SIGNAL_COOLDOWN_SECONDS:
+                    continue
+                if direction != last_signal_direction.get(symbol_key) and elapsed < OPPOSITE_COOLDOWN_SECONDS:
+                    continue
+            if symbol_key == "GOLD":
+                pv = cfg["pip_value"]
+                tp1 = round_price(entry + cfg["tp_pips"][0] * pv) if direction == "BUY" else round_price(entry - cfg["tp_pips"][0] * pv)
+                tp2 = round_price(entry + cfg["tp_pips"][1] * pv) if direction == "BUY" else round_price(entry - cfg["tp_pips"][1] * pv)
+                tp3 = round_price(entry + cfg["tp_pips"][2] * pv) if direction == "BUY" else round_price(entry - cfg["tp_pips"][2] * pv)
+                tp4 = round_price(entry + cfg["tp_pips"][3] * pv) if direction == "BUY" else round_price(entry - cfg["tp_pips"][3] * pv)
+            else:
+                tp1 = round_price(entry + cfg["tp_dollars"][0]) if direction == "BUY" else round_price(entry - cfg["tp_dollars"][0])
+                tp2 = round_price(entry + cfg["tp_dollars"][1]) if direction == "BUY" else round_price(entry - cfg["tp_dollars"][1])
+                tp3 = round_price(entry + cfg["tp_dollars"][2]) if direction == "BUY" else round_price(entry - cfg["tp_dollars"][2])
+                tp4 = round_price(entry + cfg["tp_dollars"][3]) if direction == "BUY" else round_price(entry - cfg["tp_dollars"][3])
+            user_msg_id, channel_msg_id = send_signal_message(symbol_key, direction, entry, sl, tp1, tp2, tp3, tp4, now, session_name)
+            with signal_lock:
+                sig_key = f"{symbol_key}_{now.strftime('%Y%m%d%H%M%S')}"
+                active_signals[sig_key] = {
+                    "symbol": symbol_key,
+                    "direction": direction,
+                    "entry": entry,
+                    "sl": sl,
+                    "tp1": tp1,
+                    "tp2": tp2,
+                    "tp3": tp3,
+                    "tp4": tp4,
+                    "tp1_sent": False,
+                    "tp2_sent": False,
+                    "tp3_sent": False,
+                    "open_time": now,
+                    "user_msg_id": user_msg_id,
+                    "channel_msg_id": channel_msg_id
+                }
+            daily_signal_count[count_key] = count + 1
+            last_signal_direction[symbol_key] = direction
+            last_signal_time[symbol_key] = now
     except Exception as e:
         print(f"خطا در تحلیل: {e}")
     finally:
@@ -451,74 +518,93 @@ def analyze_and_send():
 # ==========================================
 # ۷. گزارشات سیگنال
 # ==========================================
-def build_signal_report(period):
-    now = pd.Timestamp.now(tz="Asia/Tehran")
-    if period == "daily":
-        if now.hour < 21:
-            return "⏳ هنوز زمان گزارش روزانه نرسیده (بعد از ساعت ۹ شب امتحان کن)."
-        start = now.replace(hour=9, minute=0, second=0, microsecond=0)
-        end = now.replace(hour=21, minute=0, second=0, microsecond=0)
-        label = "روزانه"
-        filtered = [s for s in signal_history if start <= s["time"] < end and not s.get("ignored", False)]
-    elif period == "weekly":
-        days_since_monday = now.weekday()
-        monday = now - timedelta(days=days_since_monday)
-        monday = monday.replace(hour=9, minute=0, second=0, microsecond=0)
-        if not (now.weekday() == 4 and now.hour >= 21) and now.weekday() < 4:
-            return "⏳ هنوز زمان گزارش هفتگی نرسیده (بعد از ۹ شب جمعه امتحان کن)."
-        if now.weekday() in (5, 6):
-            monday = monday - timedelta(days=7)
-        friday = monday + timedelta(days=4)
-        end = friday.replace(hour=21, minute=0, second=0, microsecond=0)
-        start = monday
-        label = "هفتگی"
-        filtered = [s for s in signal_history if start <= s["time"] < end and not s.get("ignored", False)]
-    else:
-        return "بازه نامعتبر."
-
-    if not filtered:
-        return f"📊 گزارش {label}: هیچ سیگنالی در این بازه ثبت نشده است."
-
+def build_symbol_stats(filtered, symbol_key):
+    """آمار یک نماد خاص"""
+    cfg = SYMBOLS[symbol_key]
+    sym_signals = [s for s in filtered if s["symbol"] == symbol_key]
+    if not sym_signals:
+        return None
     grouped = {}
-    for s in filtered:
+    for s in sym_signals:
         key = (s["direction"], s["entry"], s["time"])
         if key not in grouped:
             grouped[key] = []
         grouped[key].append(s["result"])
-
     total = len(grouped)
     wins = 0
     losses = 0
-    tp1_count = 0
-    tp2_count = 0
-    tp3_count = 0
-    tp4_count = 0
-    sl_count = 0
+    tp_counts = {"TP1": 0, "TP2": 0, "TP3": 0, "TP4": 0, "SL": 0}
     for key, results in grouped.items():
         has_tp = any(r in ("TP1", "TP2", "TP3", "TP4") for r in results)
         if has_tp:
             wins += 1
         elif "SL" in results:
             losses += 1
-        tp1_count += results.count("TP1")
-        tp2_count += results.count("TP2")
-        tp3_count += results.count("TP3")
-        tp4_count += results.count("TP4")
-        sl_count += results.count("SL")
+        for r in results:
+            if r in tp_counts:
+                tp_counts[r] += 1
     win_rate = (wins / total * 100) if total > 0 else 0
+    return {
+        "total": total,
+        "wins": wins,
+        "losses": losses,
+        "tp1": tp_counts["TP1"],
+        "tp2": tp_counts["TP2"],
+        "tp3": tp_counts["TP3"],
+        "tp4": tp_counts["TP4"],
+        "sl": tp_counts["SL"],
+        "win_rate": win_rate
+    }
 
-    text = (
-        f"تعداد سیگنال : {total}\n"
-        f"سود : {wins}\n"
-        f"ضرر : {losses}\n\n"
-        f"Tp 1 : {tp1_count}\n\n"
-        f"Tp 2 : {tp2_count}\n\n"
-        f"Tp 3 : {tp3_count}\n\n"
-        f"Tp 4 : {tp4_count}\n\n"
-        f"Sl : {sl_count}\n\n"
-        f"وین ریت : {win_rate:.2f}"
-    )
-    return text
+def build_signal_report(period):
+    now = pd.Timestamp.now(tz="Asia/Tehran")
+    if period == "daily":
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = now + timedelta(days=1)
+        label = "روزانه"
+        date_str = now.strftime("%Y-%m-%d")
+        day_fa = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"][now.weekday()]
+        header = f"📊 گزارش روزانه\n\n📅 تاریخ: {date_str} ({day_fa})"
+        filtered = [s for s in signal_history if start <= s["time"] < end and not s.get("ignored", False)]
+    elif period == "weekly":
+        days_since_monday = now.weekday()
+        monday = now - timedelta(days=days_since_monday)
+        monday = monday.replace(hour=0, minute=0, second=0, microsecond=0)
+        friday = monday + timedelta(days=4)
+        friday_end = friday + timedelta(days=1)
+        start = monday
+        end = friday_end
+        label = "هفتگی"
+        date_from = monday.strftime("%Y-%m-%d")
+        date_to = friday.strftime("%Y-%m-%d")
+        header = f"📊 گزارش هفتگی\n\n📅 از دوشنبه {date_from} تا جمعه {date_to}\n📆 از دوشنبه تا جمعه"
+        filtered = [s for s in signal_history if start <= s["time"] < end and not s.get("ignored", False)]
+    else:
+        return "بازه نامعتبر."
+
+    if not filtered:
+        return f"{header}\n\n📊 هیچ سیگنالی در این بازه ثبت نشده است."
+
+    parts = [header, "\n──────────────"]
+    for symbol_key, cfg in SYMBOLS.items():
+        stats = build_symbol_stats(filtered, symbol_key)
+        if stats is None:
+            parts.append(f"\n{cfg['emoji']} {cfg['name_fa']}:\nهیچ سیگنالی ثبت نشده")
+        else:
+            parts.append(
+                f"\n{cfg['emoji']} {cfg['name_fa']}:\n"
+                f"تعداد سیگنال : {stats['total']}\n"
+                f"سود : {stats['wins']}\n"
+                f"ضرر : {stats['losses']}\n\n"
+                f"Tp 1 : {stats['tp1']}\n"
+                f"Tp 2 : {stats['tp2']}\n"
+                f"Tp 3 : {stats['tp3']}\n"
+                f"Tp 4 : {stats['tp4']}\n"
+                f"Sl : {stats['sl']}\n\n"
+                f"وین ریت : {stats['win_rate']:.2f}"
+            )
+        parts.append("\n──────────────")
+    return "\n".join(parts)
 
 # ==========================================
 # ۸. منوی اصلی
@@ -531,10 +617,7 @@ def main_reply_keyboard():
 
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
-    welcome_text = (
-        "اومدی\n"
-        "💸پس بریم بگاییم 💸"
-    )
+    welcome_text = "💸 بریم بگاییم 💸"
     bot.reply_to(message, welcome_text, reply_markup=main_reply_keyboard())
 
 @bot.message_handler(func=lambda msg: msg.text == "📈 گزارشات سیگنال‌ها")
@@ -616,5 +699,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold Bot is running (SMC + ORB)... 🚀")
+    print("Gold + BTC Bot is running (SMC + ORB)... 🚀")
     run_server()
