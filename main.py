@@ -27,20 +27,21 @@ CHECK_INTERVAL_MINUTES = 5
 SIGNAL_COOLDOWN_SECONDS = 1800
 OPPOSITE_COOLDOWN_SECONDS = 3600
 
-# سشن‌های ORB (به وقت ایران)
+SIGNAL_START_HOUR = 9
+SIGNAL_END_HOUR = 21
+
 ORB_SESSIONS = [
     {"name": "London", "start_hour": 10, "start_minute": 30, "end_hour": 11, "end_minute": 0},
     {"name": "New York", "start_hour": 17, "start_minute": 0, "end_hour": 17, "end_minute": 30},
 ]
 
-# نمادها و تنظیمات جداگانه
 SYMBOLS = {
     "GOLD": {
         "name_fa": "طلا",
         "emoji": "🥇",
         "source": "biquote",
         "api_symbol": "XAUUSD",
-        "sl_dollars": None,      # داینامیک (پشت OB/FVG)
+        "sl_dollars": None,
         "tp_pips": [20, 40, 60, 80],
         "pip_value": 0.1,
         "max_sl_pips": 30,
@@ -57,7 +58,6 @@ SYMBOLS = {
     },
 }
 
-# فقط روزهای دوشنبه تا جمعه (weekday: 0=Monday, 4=Friday)
 TRADING_DAYS = [0, 1, 2, 3, 4]
 
 ATR_PERIOD = 14
@@ -69,6 +69,8 @@ MIN_SIGNAL_LIFETIME_SECONDS = 10
 signal_history = []
 daily_signal_count = {}
 current_day = None
+
+DAY_NAMES_FA = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"]
 
 # ==========================================
 # ۲. دریافت داده و اندیکاتورها
@@ -98,7 +100,7 @@ def get_btc_ohlc(interval=TIMEFRAME, limit=200):
     df = pd.DataFrame(rows, columns=["openTime", "open", "high", "low", "close", "volume", "turnover"])
     df["openTime"] = pd.to_datetime(df["openTime"].astype(float), unit="ms", utc=True)
     df["openTime"] = df["openTime"].dt.tz_convert("Asia/Tehran")
-    for col in ["open", "high", "low", "close"]:
+    for col in ["open", "high", "low", "close", "volume"]:
         df[col] = df[col].astype(float)
     df = df.set_index("openTime").sort_index()
     if len(df) > 1:
@@ -200,6 +202,29 @@ def detect_liquidity_sweep(df, direction):
         prev_high = recent["high"].iloc[:-1].max()
         return last["high"] > prev_high and last["close"] < prev_high
 
+def is_valid_breakout_albrooks(df, orb_high, orb_low, direction):
+    if len(df) < 3:
+        return False
+    last = df.iloc[-1]
+    prev = df.iloc[-2]
+    body = abs(last["close"] - last["open"])
+    range_hl = last["high"] - last["low"]
+    if range_hl == 0 or body < range_hl * 0.5:
+        return False
+    if direction == "BUY" and last["close"] <= orb_high:
+        return False
+    if direction == "SELL" and last["close"] >= orb_low:
+        return False
+    if direction == "BUY" and prev["close"] <= orb_high:
+        return False
+    if direction == "SELL" and prev["close"] >= orb_low:
+        return False
+    if "volume" in df.columns:
+        avg_vol = df["volume"].iloc[-20:].mean()
+        if avg_vol > 0 and last["volume"] < avg_vol:
+            return False
+    return True
+
 def check_strategy(df, now, symbol_key):
     if len(df) < 50:
         return None, None, None, None
@@ -222,6 +247,8 @@ def check_strategy(df, now, symbol_key):
     elif last["close"] < orb_low:
         direction = "SELL"
     else:
+        return None, None, None, None
+    if not is_valid_breakout_albrooks(df, orb_high, orb_low, direction):
         return None, None, None, None
     ob = detect_order_block(df, direction)
     fvg = detect_fvg(df, direction)
@@ -250,7 +277,6 @@ def check_strategy(df, now, symbol_key):
             else:
                 sl = round_price(entry + cfg["max_sl_pips"] * cfg["pip_value"])
     else:
-        # بیت‌کوین: استاپ دلاری ثابت
         if direction == "BUY":
             sl = round_price(entry - cfg["sl_dollars"])
         else:
@@ -445,6 +471,9 @@ def analyze_and_send():
         if now.weekday() not in TRADING_DAYS:
             print("آخر هفته - سیگنال صادر نمی‌شود.")
             return
+        if not (SIGNAL_START_HOUR <= now.hour < SIGNAL_END_HOUR):
+            print(f"خارج از بازه سیگنال ({now.strftime('%H:%M')})")
+            return
         today = now.strftime("%Y-%m-%d")
         if current_day != today:
             current_day = today
@@ -519,11 +548,7 @@ def analyze_and_send():
 # ۷. گزارشات سیگنال
 # ==========================================
 def build_symbol_stats(filtered, symbol_key):
-    """آمار یک نماد خاص"""
-    cfg = SYMBOLS[symbol_key]
     sym_signals = [s for s in filtered if s["symbol"] == symbol_key]
-    if not sym_signals:
-        return None
     grouped = {}
     for s in sym_signals:
         key = (s["direction"], s["entry"], s["time"])
@@ -556,63 +581,59 @@ def build_symbol_stats(filtered, symbol_key):
         "win_rate": win_rate
     }
 
-def build_signal_report(period):
+def build_signal_report(symbol_key, period):
     now = pd.Timestamp.now(tz="Asia/Tehran")
+    cfg = SYMBOLS[symbol_key]
     if period == "daily":
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        end = now + timedelta(days=1)
-        label = "روزانه"
-        date_str = now.strftime("%Y-%m-%d")
-        day_fa = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"][now.weekday()]
-        header = f"📊 گزارش روزانه\n\n📅 تاریخ: {date_str} ({day_fa})"
-        filtered = [s for s in signal_history if start <= s["time"] < end and not s.get("ignored", False)]
+        if now.hour >= SIGNAL_START_HOUR:
+            start = now.replace(hour=SIGNAL_START_HOUR, minute=0, second=0, microsecond=0)
+        else:
+            start = (now - timedelta(days=1)).replace(hour=SIGNAL_START_HOUR, minute=0, second=0, microsecond=0)
+        end = start + timedelta(days=1)
+        report_date = start.strftime("%Y-%m-%d")
+        day_fa = DAY_NAMES_FA[start.weekday()]
+        header = f"📊 گزارش روزانه\n\n📅 تاریخ: {report_date} ({day_fa})"
+        filtered = [s for s in signal_history if start <= s["time"] < end and s["symbol"] == symbol_key and not s.get("ignored", False)]
     elif period == "weekly":
         days_since_monday = now.weekday()
-        monday = now - timedelta(days=days_since_monday)
-        monday = monday.replace(hour=0, minute=0, second=0, microsecond=0)
-        friday = monday + timedelta(days=4)
-        friday_end = friday + timedelta(days=1)
+        monday = (now - timedelta(days=days_since_monday)).replace(hour=SIGNAL_START_HOUR, minute=0, second=0, microsecond=0)
+        if now < monday:
+            monday = monday - timedelta(days=7)
+        sunday = monday + timedelta(days=6)
+        end = sunday.replace(hour=21, minute=0, second=0, microsecond=0)
         start = monday
-        end = friday_end
-        label = "هفتگی"
-        date_from = monday.strftime("%Y-%m-%d")
-        date_to = friday.strftime("%Y-%m-%d")
-        header = f"📊 گزارش هفتگی\n\n📅 از دوشنبه {date_from} تا جمعه {date_to}\n📆 از دوشنبه تا جمعه"
-        filtered = [s for s in signal_history if start <= s["time"] < end and not s.get("ignored", False)]
+        date_from = start.strftime("%Y-%m-%d")
+        date_to = sunday.strftime("%Y-%m-%d")
+        header = f"📊 گزارش هفتگی\n\n📅 از دوشنبه {date_from} تا یکشنبه {date_to}\n📆 از دوشنبه تا یکشنبه"
+        filtered = [s for s in signal_history if start <= s["time"] < end and s["symbol"] == symbol_key and not s.get("ignored", False)]
     else:
         return "بازه نامعتبر."
 
-    if not filtered:
-        return f"{header}\n\n📊 هیچ سیگنالی در این بازه ثبت نشده است."
-
-    parts = [header, "\n──────────────"]
-    for symbol_key, cfg in SYMBOLS.items():
-        stats = build_symbol_stats(filtered, symbol_key)
-        if stats is None:
-            parts.append(f"\n{cfg['emoji']} {cfg['name_fa']}:\nهیچ سیگنالی ثبت نشده")
-        else:
-            parts.append(
-                f"\n{cfg['emoji']} {cfg['name_fa']}:\n"
-                f"تعداد سیگنال : {stats['total']}\n"
-                f"سود : {stats['wins']}\n"
-                f"ضرر : {stats['losses']}\n\n"
-                f"Tp 1 : {stats['tp1']}\n"
-                f"Tp 2 : {stats['tp2']}\n"
-                f"Tp 3 : {stats['tp3']}\n"
-                f"Tp 4 : {stats['tp4']}\n"
-                f"Sl : {stats['sl']}\n\n"
-                f"وین ریت : {stats['win_rate']:.2f}"
-            )
-        parts.append("\n──────────────")
-    return "\n".join(parts)
+    stats = build_symbol_stats(filtered, symbol_key)
+    text = (
+        f"{header}\n\n"
+        f"──────────────\n\n"
+        f"{cfg['emoji']} {cfg['name_fa']}:\n"
+        f"تعداد سیگنال : {stats['total']}\n"
+        f"سود : {stats['wins']}\n"
+        f"ضرر : {stats['losses']}\n\n"
+        f"Tp 1 : {stats['tp1']}\n"
+        f"Tp 2 : {stats['tp2']}\n"
+        f"Tp 3 : {stats['tp3']}\n"
+        f"Tp 4 : {stats['tp4']}\n"
+        f"Sl : {stats['sl']}\n\n"
+        f"وین ریت : {stats['win_rate']:.2f}"
+    )
+    return text
 
 # ==========================================
-# ۸. منوی اصلی
+# ۸. منوی اصلی (سه دکمه: طلا، BTC)
 # ==========================================
 def main_reply_keyboard():
     keyboard = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=1)
-    btn1 = telebot.types.KeyboardButton("📈 گزارشات سیگنال‌ها")
-    keyboard.add(btn1)
+    btn1 = telebot.types.KeyboardButton("📈 گزارشات طلا")
+    btn2 = telebot.types.KeyboardButton("📈 گزارشات BTC")
+    keyboard.add(btn1, btn2)
     return keyboard
 
 @bot.message_handler(commands=["start", "help"])
@@ -620,21 +641,33 @@ def send_welcome(message):
     welcome_text = "💸 بریم بگاییم 💸"
     bot.reply_to(message, welcome_text, reply_markup=main_reply_keyboard())
 
-@bot.message_handler(func=lambda msg: msg.text == "📈 گزارشات سیگنال‌ها")
-def handle_reports_menu(message):
+@bot.message_handler(func=lambda msg: msg.text == "📈 گزارشات طلا")
+def handle_gold_reports_menu(message):
     keyboard = telebot.types.InlineKeyboardMarkup(row_width=2)
-    btn_daily = telebot.types.InlineKeyboardButton("📅 گزارش روزانه", callback_data="rep_daily")
-    btn_weekly = telebot.types.InlineKeyboardButton("🗓 گزارش هفتگی", callback_data="rep_weekly")
+    btn_daily = telebot.types.InlineKeyboardButton("📅 گزارش روزانه", callback_data="rep_gold_daily")
+    btn_weekly = telebot.types.InlineKeyboardButton("🗓 گزارش هفتگی", callback_data="rep_gold_weekly")
     keyboard.add(btn_daily, btn_weekly)
-    bot.reply_to(message, "نوع گزارش را انتخاب کن:", reply_markup=keyboard)
+    bot.reply_to(message, "نوع گزارش طلا را انتخاب کن:", reply_markup=keyboard)
+
+@bot.message_handler(func=lambda msg: msg.text == "📈 گزارشات BTC")
+def handle_btc_reports_menu(message):
+    keyboard = telebot.types.InlineKeyboardMarkup(row_width=2)
+    btn_daily = telebot.types.InlineKeyboardButton("📅 گزارش روزانه", callback_data="rep_btc_daily")
+    btn_weekly = telebot.types.InlineKeyboardButton("🗓 گزارش هفتگی", callback_data="rep_btc_weekly")
+    keyboard.add(btn_daily, btn_weekly)
+    bot.reply_to(message, "نوع گزارش بیت‌کوین را انتخاب کن:", reply_markup=keyboard)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("rep_"))
 def handle_report_callback(call):
     try:
-        if call.data == "rep_daily":
-            text = build_signal_report("daily")
-        elif call.data == "rep_weekly":
-            text = build_signal_report("weekly")
+        if call.data == "rep_gold_daily":
+            text = build_signal_report("GOLD", "daily")
+        elif call.data == "rep_gold_weekly":
+            text = build_signal_report("GOLD", "weekly")
+        elif call.data == "rep_btc_daily":
+            text = build_signal_report("BTCUSDT", "daily")
+        elif call.data == "rep_btc_weekly":
+            text = build_signal_report("BTCUSDT", "weekly")
         else:
             text = "بازه نامعتبر."
         bot.answer_callback_query(call.id)
@@ -699,5 +732,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_scheduler, daemon=True).start()
     threading.Thread(target=live_monitor_loop, daemon=True).start()
-    print("Gold + BTC Bot is running (SMC + ORB)... 🚀")
+    print("Gold + BTC Bot is running (SMC + ORB + Al Brooks)... 🚀")
     run_server()
