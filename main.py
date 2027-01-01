@@ -24,13 +24,13 @@ PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://my-telegram-bot-gso9.onre
 TIMEFRAME = "5m"
 CHECK_INTERVAL_MINUTES = 5
 
-SIGNAL_COOLDOWN_SECONDS = 600       # ۱۰ دقیقه هم‌جهت
-OPPOSITE_COOLDOWN_SECONDS = 1200    # ۲۰ دقیقه مخالف
+SIGNAL_COOLDOWN_SECONDS = 300       # ۵ دقیقه هم‌جهت
+OPPOSITE_COOLDOWN_SECONDS = 600     # ۱۰ دقیقه مخالف
 
 SIGNAL_START_HOUR = 9
 SIGNAL_END_HOUR = 21
 
-STRUCTURE_LOOKBACK = 5
+STRUCTURE_LOOKBACK = 3
 
 PIP_VALUE = 0.1
 TP1_PIPS = 20
@@ -46,7 +46,7 @@ ATR_PERIOD = 14
 MIN_ATR_PIPS = 1
 
 MAX_SIGNALS_PER_DAY = 12
-MAX_ACTIVE_SIGNALS = 2
+MAX_ACTIVE_SIGNALS = 3
 
 MONITOR_INTERVAL_SECONDS = 5
 MIN_SIGNAL_LIFETIME_SECONDS = 10
@@ -122,9 +122,12 @@ def detect_structure_break(df):
     return None
 
 def detect_order_block(df, direction):
+    """نزدیک‌ترین Order Block معتبر به قیمت فعلی (از آخر به اول)"""
     if len(df) < 10:
         return None
-    for i in range(len(df) - 3, -1, -1):
+    # فقط ۵۰ کندل آخر رو بررسی کن
+    start_idx = max(1, len(df) - 50)
+    for i in range(len(df) - 2, start_idx, -1):
         candle = df.iloc[i]
         next_candle = df.iloc[i + 1]
         body = abs(candle["close"] - candle["open"])
@@ -138,13 +141,13 @@ def detect_order_block(df, direction):
     return None
 
 def detect_fvg(df, direction):
+    """FVG واقعی: شکاف بین کندل اول و سوم، در ۵۰ کندل آخر (از آخر به اول)"""
     if len(df) < 5:
         return None
-    for i in range(len(df) - 3, len(df) - 1):
-        if i < 1:
-            continue
-        c1 = df.iloc[i - 1]
-        c3 = df.iloc[i + 1]
+    start_idx = max(2, len(df) - 50)
+    for i in range(len(df) - 1, start_idx - 1, -1):
+        c1 = df.iloc[i - 2]
+        c3 = df.iloc[i]
         if direction == "BUY":
             if c3["low"] > c1["high"]:
                 return {"high": float(c3["low"]), "low": float(c1["high"])}
@@ -154,22 +157,20 @@ def detect_fvg(df, direction):
     return None
 
 # ==========================================
-# Liquidity Sweep (آسون‌تر شده)
+# Liquidity Sweep (فقط لمس - آسون‌تر)
 # ==========================================
 def detect_liquidity_sweep(df, direction):
-    """تشخیص Liquidity Sweep (آسون‌تر: هر لمس کف/سقف قبلی کافیه)"""
+    """تشخیص Liquidity Sweep (فقط لمس کف/سقف قبلی کافیه)"""
     if len(df) < 10:
         return False
     recent = df.iloc[-10:]
     last = df.iloc[-1]
     if direction == "BUY":
-        # کف قبلی (بدون احتساب آخرین کندل)
         prev_low = recent["low"].iloc[:-1].min()
-        # لمس کف قبلی و برگشت به بالا
-        return last["low"] <= prev_low and last["close"] > prev_low
+        return last["low"] <= prev_low
     else:
         prev_high = recent["high"].iloc[:-1].max()
-        return last["high"] >= prev_high and last["close"] < prev_high
+        return last["high"] >= prev_high
 
 def is_valid_breakout_albrooks(df, direction):
     if len(df) < 3:
@@ -177,11 +178,11 @@ def is_valid_breakout_albrooks(df, direction):
     last = df.iloc[-1]
     body = abs(last["close"] - last["open"])
     range_hl = last["high"] - last["low"]
-    if range_hl == 0 or body < range_hl * 0.3:
+    if range_hl == 0 or body < range_hl * 0.2:
         return False
     if "volume" in df.columns:
         avg_vol = df["volume"].iloc[-20:].mean()
-        if avg_vol > 0 and last["volume"] < avg_vol * 0.5:
+        if avg_vol > 0 and last["volume"] < avg_vol * 0.3:
             return False
     return True
 
@@ -197,7 +198,6 @@ def check_strategy(df, now):
         return None, None, None, None
     if not is_valid_breakout_albrooks(df, direction):
         return None, None, None, None
-    # Liquidity Sweep (آسون‌تر شده)
     if not detect_liquidity_sweep(df, direction):
         return None, None, None, None
     ob = detect_order_block(df, direction)
